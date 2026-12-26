@@ -11,14 +11,28 @@ use qos_common::{
 use crate::autorate::AutoRateConfig;
 use crate::mwan_sync::MwanSyncConfig;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LoadedPolicy {
     pub global: GlobalConfig,
     pub autorate: AutoRateConfig,
     pub mwan_sync: MwanSyncConfig,
+    pub nss_qdisc_enabled: bool,
     pub clients: HashMap<u32, ClientPolicy>,
     /// Custom P0 gaming/voice ports keyed by `(proto << 16) | port`.
     pub custom_ports: HashSet<u32>,
+}
+
+impl Default for LoadedPolicy {
+    fn default() -> Self {
+        Self {
+            global: GlobalConfig::default(),
+            autorate: AutoRateConfig::default(),
+            mwan_sync: MwanSyncConfig::default(),
+            nss_qdisc_enabled: true,
+            clients: HashMap::new(),
+            custom_ports: HashSet::new(),
+        }
+    }
 }
 
 /// Converts megabits/sec (Mbps) to bytes/sec.
@@ -50,13 +64,7 @@ pub fn kbps_bytes_to_bps(kb_per_sec: u64) -> u64 {
 /// ```
 /// (client download/upload caps are in KB/s; 0 = unlimited)
 pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
-    let mut out = LoadedPolicy {
-        global: GlobalConfig::default(),
-        autorate: AutoRateConfig::default(),
-        mwan_sync: MwanSyncConfig::default(),
-        clients: HashMap::new(),
-        custom_ports: HashSet::new(),
-    };
+    let mut out = LoadedPolicy::default();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -149,6 +157,7 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                 }
                 "mwan_sync" => out.mwan_sync.enabled = val == "1" || val == "true",
                 "mwan_flow_cap" => out.mwan_sync.flow_cap_enabled = val != "0" && val != "false",
+                "nss_qdisc" => out.nss_qdisc_enabled = val != "0" && val != "false",
                 "mwan_stats_file" => {
                     if !val.is_empty() {
                         out.mwan_sync.stats_path = PathBuf::from(val);

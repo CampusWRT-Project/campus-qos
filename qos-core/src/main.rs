@@ -1,6 +1,7 @@
 mod autorate;
 mod ebpf_loader;
 mod mwan_sync;
+mod nss_qdisc;
 mod policy;
 mod stats_export;
 mod sys_tuner;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::autorate::{AutoRateController, LatencyProber};
 use crate::ebpf_loader::QosEbpfEngine;
 use crate::mwan_sync::poll_mwan_sync;
+use crate::nss_qdisc::NssQdiscManager;
 use crate::policy::{load_policy_file, LoadedPolicy};
 use crate::stats_export::{write_atomic, RateTracker};
 use crate::sys_tuner::AdaptiveTuner;
@@ -167,6 +169,8 @@ fn main() {
     } else {
         None
     };
+    let mut nss_qdisc = NssQdiscManager::new();
+    nss_qdisc.sync(&cur_policy, true);
     let interval = Duration::from_millis(cli.stats_interval_ms);
     let mut last_export = Instant::now() - interval;
 
@@ -210,6 +214,7 @@ fn main() {
                                 new_pol.custom_ports.len()
                             );
                             cur_policy = new_pol;
+                            nss_qdisc.sync(&cur_policy, true);
                         }
                         Err(e) => eprintln!("[qos-core] hot-reload BPF apply failed: {e}"),
                     }
@@ -259,14 +264,18 @@ fn main() {
                         active_flow_cap.0,
                         active_flow_cap.1
                     );
+                    nss_qdisc.sync(&cur_policy, true);
                 }
             }
+            nss_qdisc.sync(&cur_policy, false);
 
             let gs = engine.read_global_state();
             let cs = engine.read_client_states();
             let lat = prober.snapshot();
             let ar_before = autorate.status();
             let tuner_snap = tuner.as_ref().map(|t| t.snapshot());
+            let nss_snap = nss_qdisc.snapshot().clone();
+            let wan_totals = nss_qdisc.read_wan_traffic_totals();
             let (json, dl_bps, ul_bps, total_pps, game_active) = tracker.render_json(
                 engine.iface(),
                 started.elapsed().as_secs(),
@@ -279,6 +288,8 @@ fn main() {
                 &ar_before,
                 &mwan_snap,
                 tuner_snap.as_ref(),
+                Some(&nss_snap),
+                wan_totals,
             );
             if let Some(ref mut t) = tuner {
                 t.tick(total_pps, game_active);
@@ -290,6 +301,7 @@ fn main() {
                 cur_policy.global.dl_rate_bps = new_dl;
                 cur_policy.global.ul_rate_bps = new_ul;
                 let _ = engine.update_global_cfg(cur_policy.global);
+                nss_qdisc.sync(&cur_policy, true);
             }
             last_export = Instant::now();
         }
@@ -297,6 +309,7 @@ fn main() {
         thread::sleep(Duration::from_millis(250));
     }
 
+    nss_qdisc.teardown();
     probe_shutdown.store(true, Ordering::SeqCst);
     let gs = engine.read_global_state();
     eprintln!(

@@ -81,7 +81,7 @@ _write_client_rule() {
 }
 
 qos_generate_policy() {
-	local enabled iface dl_mbps ul_mbps mwan_sync mwan_flow_cap game_prio game_reserve burst_ms ecn game_ports
+	local enabled iface dl_mbps ul_mbps mwan_sync mwan_flow_cap nss_qdisc game_prio game_reserve burst_ms ecn game_ports
 	local autorate dl_min dl_max ul_min ul_max rtt_thresh reflectors
 	local lan_ip lan_mask
 
@@ -92,6 +92,7 @@ qos_generate_policy() {
 	config_get ul_mbps main ul_mbps "0"
 	config_get_bool mwan_sync main mwan_sync 0
 	config_get_bool mwan_flow_cap main mwan_flow_cap 1
+	config_get_bool nss_qdisc main nss_qdisc 1
 	config_get_bool game_prio main game_prio 1
 	config_get game_reserve main game_reserve_pct 15
 	config_get burst_ms main burst_ms 30
@@ -136,6 +137,7 @@ qos_generate_policy() {
 		printf 'ul_mbps=%s\n' "$(_sanitize_line "$ul_mbps")"
 		printf 'mwan_sync=%s\n' "$(_sanitize_uint "$mwan_sync")"
 		printf 'mwan_flow_cap=%s\n' "$(_sanitize_uint "$mwan_flow_cap")"
+		printf 'nss_qdisc=%s\n' "$(_sanitize_uint "$nss_qdisc")"
 		printf 'game_prio=%s\n' "$(_sanitize_uint "$game_prio")"
 		printf 'game_reserve_pct=%s\n' "$(_sanitize_uint "$game_reserve")"
 		printf 'burst_ms=%s\n' "$(_sanitize_uint "$burst_ms")"
@@ -183,9 +185,26 @@ start_service() {
 		--stats-file "$QOS_STATS" \
 		--stats-interval-ms 1000
 	procd_set_param respawn 3600 10 0
+	procd_set_param term_timeout 10
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+stop_service() {
+	# Safety net if qos-core was SIGKILLed before running its clean NSS qdisc teardown:
+	# only touch tc root qdisc if our own nft table was left behind (never touch external SQM).
+	if nft list table inet campusqos_nss >/dev/null 2>&1; then
+		nft delete table inet campusqos_nss 2>/dev/null || true
+		[ -w /sys/kernel/debug/ecm/ecm_db/defunct_all ] && \
+			printf '1\n' > /sys/kernel/debug/ecm/ecm_db/defunct_all 2>/dev/null || true
+		local dev
+		for dev in eth0 wan; do
+			if tc qdisc show dev "$dev" 2>/dev/null | grep -q 'nssfq_codel 10:'; then
+				tc qdisc del dev "$dev" root 2>/dev/null || true
+			fi
+		done
+	fi
 }
 
 reload_service() {

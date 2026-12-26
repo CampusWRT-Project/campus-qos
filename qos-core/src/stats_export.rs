@@ -12,6 +12,7 @@ use qos_common::{
 
 use crate::autorate::{AutoRateStatus, LatencySnapshot};
 use crate::mwan_sync::MwanSyncSnapshot;
+use crate::nss_qdisc::NssQdiscSnapshot;
 use crate::sys_tuner::TunerSnapshot;
 
 const HISTORY_CAP: usize = 60;
@@ -27,6 +28,11 @@ struct HistPoint {
 
 pub struct RateTracker {
     prev_global: Option<(GlobalState, f64)>,
+    prev_wan_totals: Option<((u64, u64, u64, u64, u64), f64)>,
+    hw_rx_bytes: u64,
+    hw_tx_bytes: u64,
+    hw_rx_pkts: u64,
+    hw_tx_pkts: u64,
     prev_clients: HashMap<u32, (u64, u64, u64, u64, u64)>, // (rx_b, tx_b, rx_p, tx_p, game_p)
     peak_dl_bps: u64,
     peak_ul_bps: u64,
@@ -38,6 +44,11 @@ impl RateTracker {
     pub fn new() -> Self {
         Self {
             prev_global: None,
+            prev_wan_totals: None,
+            hw_rx_bytes: 0,
+            hw_tx_bytes: 0,
+            hw_rx_pkts: 0,
+            hw_tx_pkts: 0,
             prev_clients: HashMap::new(),
             peak_dl_bps: 0,
             peak_ul_bps: 0,
@@ -59,6 +70,8 @@ impl RateTracker {
         ar: &AutoRateStatus,
         mwan: &MwanSyncSnapshot,
         tuner: Option<&TunerSnapshot>,
+        nss_qdisc: Option<&NssQdiscSnapshot>,
+        wan_totals: Option<(u64, u64, u64, u64, u64)>,
     ) -> (String, u64, u64, u64, bool) {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -91,6 +104,48 @@ impl RateTracker {
                 (0, 0, 0, 0, 0, 0, 1.0)
             };
         self.prev_global = Some((*gs, now_mono_s));
+
+        // When Qualcomm NSS/ECM hardware offload is active, 99%+ of forwarded bytes bypass
+        // br-lan eBPF after handshake; fuse sysfs WAN leaf counters (which carry ECM pcpu_stats)
+        // so live dashboard curves, peak telemetry, and AutoRate stay accurate.
+        let (dl_bps, ul_bps, rx_pps, tx_pps) = match wan_totals {
+            Some(cur_w) => {
+                let fused = if let Some((prev_w, pt)) = self.prev_wan_totals {
+                    // Guard against WAN set changes or counter reset when a macvlan restarts
+                    if cur_w.0 == prev_w.0 && cur_w.1 >= prev_w.1 && cur_w.2 >= prev_w.2 {
+                        let wdt = (now_mono_s - pt).max(0.1);
+                        let drx_b = cur_w.1 - prev_w.1;
+                        let dtx_b = cur_w.2 - prev_w.2;
+                        let drx_p = cur_w.3.saturating_sub(prev_w.3);
+                        let dtx_p = cur_w.4.saturating_sub(prev_w.4);
+                        self.hw_rx_bytes = self.hw_rx_bytes.saturating_add(drx_b);
+                        self.hw_tx_bytes = self.hw_tx_bytes.saturating_add(dtx_b);
+                        self.hw_rx_pkts = self.hw_rx_pkts.saturating_add(drx_p);
+                        self.hw_tx_pkts = self.hw_tx_pkts.saturating_add(dtx_p);
+                        let w_dl = (drx_b as f64 / wdt) as u64;
+                        let w_ul = (dtx_b as f64 / wdt) as u64;
+                        let w_rxp = (drx_p as f64 / wdt) as u64;
+                        let w_txp = (dtx_p as f64 / wdt) as u64;
+                        (
+                            dl_bps.max(w_dl),
+                            ul_bps.max(w_ul),
+                            rx_pps.max(w_rxp),
+                            tx_pps.max(w_txp),
+                        )
+                    } else {
+                        (dl_bps, ul_bps, rx_pps, tx_pps)
+                    }
+                } else {
+                    (dl_bps, ul_bps, rx_pps, tx_pps)
+                };
+                self.prev_wan_totals = Some((cur_w, now_mono_s));
+                fused
+            }
+            None => {
+                self.prev_wan_totals = None;
+                (dl_bps, ul_bps, rx_pps, tx_pps)
+            }
+        };
 
         if dl_bps > self.peak_dl_bps {
             self.peak_dl_bps = dl_bps;
@@ -201,10 +256,10 @@ impl RateTracker {
             self.peak_dl_bps,
             self.peak_ul_bps,
             self.peak_game_pps,
-            gs.total_rx_bytes,
-            gs.total_tx_bytes,
-            gs.total_rx_pkts,
-            gs.total_tx_pkts,
+            gs.total_rx_bytes.max(self.hw_rx_bytes),
+            gs.total_tx_bytes.max(self.hw_tx_bytes),
+            gs.total_rx_pkts.max(self.hw_rx_pkts),
+            gs.total_tx_pkts.max(self.hw_tx_pkts),
             gs.total_game_pkts,
             gs.total_game_bytes,
             gs.total_ack_pkts,
@@ -296,6 +351,19 @@ impl RateTracker {
                 tsnap.max_cpu_pct,
                 tsnap.max_softirq_pct,
                 tsnap.irq_migrations,
+            );
+        }
+        if let Some(nsnap) = nss_qdisc {
+            let _ = write!(
+                out,
+                "\"nss_offload\":{{\"ecm_active\":{},\"qdisc_capable\":{},\"qdisc_active\":{},\"shaper_dev\":\"{}\",\"lanes\":{},\"ul_kbit\":{},\"fastlane\":{}}},",
+                if nsnap.ecm_active { "true" } else { "false" },
+                if nsnap.qdisc_capable { "true" } else { "false" },
+                if nsnap.qdisc_active { "true" } else { "false" },
+                nsnap.shaper_dev,
+                if nsnap.lanes { "true" } else { "false" },
+                nsnap.ul_kbit,
+                if nsnap.fastlane { "true" } else { "false" },
             );
         }
         out.push_str("\"clients\":[");
