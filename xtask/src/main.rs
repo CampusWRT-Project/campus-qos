@@ -19,6 +19,8 @@ fn build_ebpf(release: bool) -> Result<(), String> {
         .args([
             &format!("+{toolchain}"),
             "build",
+            "--config",
+            "resolver.incompatible-rust-versions=\"fallback\"",
             "--target=bpfel-unknown-none",
             "-Z",
             "build-std=core",

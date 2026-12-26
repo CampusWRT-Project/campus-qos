@@ -2,6 +2,7 @@
 name = "qos-ebpf"
 version = "0.1.0"
 edition = "2021"
+resolver = "3"
 
 [dependencies]
 aya-ebpf = "0.1"
