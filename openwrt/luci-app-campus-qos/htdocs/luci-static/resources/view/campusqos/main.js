@@ -159,7 +159,8 @@ return view.extend({
 			'.cq-btns{display:inline-flex;gap:5px;flex-wrap:wrap;align-items:center;}',
 			'.cq-bxs{padding:3px 8px!important;font-size:11.5px!important;height:auto!important;border-radius:6px!important;}',
 			'.cq-ctrls{display:flex;flex-wrap:wrap;gap:6px;align-items:center;}',
-			'.cq-ctrls select,.cq-ctrls input,.cq-ctrls button{height:30px;font-size:12px;border-radius:6px;}'
+			'.cq-ctrls select,.cq-ctrls input,.cq-ctrls button{height:30px;font-size:12px;border-radius:6px;}',
+			'.cq-nss-note{display:none;align-items:flex-start;gap:8px;padding:9px 12px;border-radius:8px;border:1px solid rgba(16,185,129,.32);background:rgba(16,185,129,.08);font-size:12px;line-height:1.5;margin-bottom:10px;}'
 		].join('\n');
 		document.head.appendChild(s);
 	},
@@ -374,12 +375,14 @@ return view.extend({
 		var self = this;
 
 		var statusPill = E('span', { 'class': 'cq-pill ok' }, [E('span', { 'class': 'cq-dot' }), E('span', {}, '加载中...')]);
+		var nssPill = E('span', { 'class': 'cq-pill ok', 'style': 'display:none;' }, [E('span', { 'class': 'cq-dot' }), E('span', {}, 'NSS')]);
 		var gradePill = E('span', { 'class': 'cq-pill ok' }, '评级 -');
 		var latPill = E('span', { 'class': 'cq-pill info' }, 'RTT - ms');
 		var gamePill = E('span', { 'class': 'cq-pill info' }, '电竞通道就绪');
 		var mwanPill = E('span', { 'class': 'cq-pill ok', 'style': 'display:none;' }, 'MWAN 联动');
 		var capPill = E('span', { 'class': 'cq-pill' }, '全局上限: 不限速');
 		var rttPill = E('span', { 'class': 'cq-pill info' }, 'RPC - ms');
+		var nssNoteEl = E('div', { 'class': 'cq-nss-note' });
 
 		var pauseBtn = E('button', {
 			'class': 'cbi-button cbi-button-neutral',
@@ -564,11 +567,43 @@ return view.extend({
 			var lat = d.latency || {};
 			var ar = d.autorate || {};
 			var mw = d.mwan || {};
+			var nss = d.nss_offload || {};
 			var cls = d.clients || [];
 
 			// Top status strip
 			statusPill.className = 'cq-pill ' + (d.running ? 'ok' : 'warn');
-			statusPill.lastChild.textContent = d.running ? ('eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
+			if (!d.running) {
+				statusPill.lastChild.textContent = '引擎未运行';
+			} else if (nss.qdisc_active) {
+				statusPill.lastChild.textContent = 'eBPF + NSS 硬件协同 · ' + (d.iface || 'br-lan');
+			} else if (nss.ecm_active) {
+				statusPill.lastChild.textContent = 'eBPF + ECM 融合 · ' + (d.iface || 'br-lan');
+			} else {
+				statusPill.lastChild.textContent = 'eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan');
+			}
+
+			if (nss.qdisc_active) {
+				var ulM = (Number(nss.ul_kbit) || 0) / 1000;
+				var ulStr = ulM >= 100 ? ulM.toFixed(0) : (ulM === Math.floor(ulM) ? ulM.toFixed(0) : ulM.toFixed(1));
+				nssPill.style.display = '';
+				nssPill.className = 'cq-pill ok';
+				nssPill.lastChild.textContent = 'NSS 硬件整形 · ' + (nss.shaper_dev || 'eth0') + ' ↑' + ulStr + 'M' + (nss.fastlane ? ' · 游戏快车道' : '');
+				nssPill.title = '高通 qca-nss-qdisc 已在 ' + (nss.shaper_dev || 'eth0') + ' 激活（' + (nss.lanes ? 'DSA 双频分道，LAN 不限速' : '物理口直连整形') + ' · nssfq_codel' + (nss.fastlane ? ' + 64p 游戏/ICMP/VIP 快车道' : '') + '）';
+				nssNoteEl.style.display = 'flex';
+				nssNoteEl.textContent = '高通 NSS/ECM 硬件加速协同中：上方实时总速率、峰值与 60s 曲线已自动融合 NSS 硬件加速计数；上行防缓冲膨胀已由 ' + (nss.shaper_dev || 'eth0') + ' 硬件整形树（↑' + ulStr + ' Mbps' + (nss.fastlane ? ' + 64p 游戏/ICMP/VIP 快车道' : '') + '）接管。稳态大流走硬件直通不经 CPU，因此下方单终端表仅记录首包握手与未卸载流量。';
+			} else if (nss.ecm_active) {
+				nssPill.style.display = '';
+				nssPill.className = 'cq-pill info';
+				nssPill.lastChild.textContent = nss.qdisc_capable ? 'NSS 硬件加速在线 · 遥测融合' : 'ECM 硬件加速在线 · 遥测融合';
+				nssPill.title = nss.qdisc_capable
+					? '检测到高通 ECM 与 qca-nss-qdisc；在下方设置上行带宽上限并启用 NSS 硬件整形即可接管硬件上行流控。'
+					: '检测到高通 ECM 硬件加速；上方总速率已自动融合 WAN 硬件计数。';
+				nssNoteEl.style.display = 'flex';
+				nssNoteEl.textContent = '高通 ECM 硬件卸载已启用：上方总速率与 60s 曲线已自动融合硬件加速计数；' + (nss.qdisc_capable ? '如需启用 NSS 硬件防缓冲膨胀，请在下方设置上行上限并开启「高通 NSS 硬件上行整形」。' : '') + '稳态流直通硬件不经 CPU，下方单终端表仅记录握手与未卸载流量。';
+			} else {
+				nssPill.style.display = 'none';
+				nssNoteEl.style.display = 'none';
+			}
 
 			var gr = lat.grade || 'N/A';
 			gradePill.className = 'cq-pill ' + (gr === 'A+' || gr === 'A' ? 'ok' : (gr === 'B' ? 'warn' : (gr === 'N/A' ? 'info' : 'bulk')));
@@ -588,8 +623,10 @@ return view.extend({
 			var arTag = ar.enabled
 				? ('AutoRate(' + (ar.state === 'backing_off' ? '拥塞降速' : (ar.state === 'probing_up' ? '顺畅提速' : '稳态')) + ', 调速 ' + (ar.adjustments || 0) + '次) ')
 				: '';
-			var capTxt = (cfg.dl_rate_bps > 0 || cfg.ul_rate_bps > 0)
-				? (arTag + '上限: ↓' + fmtRate(cfg.eff_dl_bps || cfg.dl_rate_bps) + ' / ↑' + fmtRate(cfg.eff_ul_bps || cfg.ul_rate_bps))
+			var dlCap = Number(cfg.eff_dl_bps || cfg.dl_rate_bps) || 0;
+			var ulCap = Number(cfg.eff_ul_bps || cfg.ul_rate_bps) || 0;
+			var capTxt = (dlCap > 0 || ulCap > 0)
+				? (arTag + '上限: ↓' + (dlCap > 0 ? fmtRate(dlCap) : '不限速') + ' / ↑' + (ulCap > 0 ? fmtRate(ulCap) : '不限速'))
 				: '全局上限: 监控模式（不限速）';
 			capPill.textContent = capTxt;
 
@@ -615,13 +652,14 @@ return view.extend({
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
 
 			// 6 KPI Cards
+			var hwTag = nss.ecm_active ? ' · NSS融合' : '';
 			kDl.v.textContent = fmtRate(g.dl_bps);
 			kDl.r.textContent = '峰值 ' + fmtRate(g.peak_dl_bps);
-			kDl.s.textContent = '累计 ' + fmtBytes(g.rx_bytes) + ' · ' + (g.rx_pps || 0) + ' pps';
+			kDl.s.textContent = '累计 ' + fmtBytes(g.rx_bytes) + ' · ' + (g.rx_pps || 0) + ' pps' + hwTag;
 
 			kUl.v.textContent = fmtRate(g.ul_bps);
 			kUl.r.textContent = '峰值 ' + fmtRate(g.peak_ul_bps);
-			kUl.s.textContent = '累计 ' + fmtBytes(g.tx_bytes) + ' · ' + (g.tx_pps || 0) + ' pps';
+			kUl.s.textContent = '累计 ' + fmtBytes(g.tx_bytes) + ' · ' + (g.tx_pps || 0) + ' pps' + hwTag;
 
 			kGm.v.textContent = (g.game_pps || 0) + ' pps';
 			kGm.r.textContent = '峰值 ' + (g.peak_game_pps || 0) + ' pps';
@@ -742,7 +780,7 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'cq-bar' }, [
-				E('div', { 'class': 'cq-btns' }, [statusPill, gradePill, latPill, gamePill, mwanPill, capPill]),
+				E('div', { 'class': 'cq-btns' }, [statusPill, nssPill, gradePill, latPill, gamePill, mwanPill, capPill]),
 				rttPill
 			]),
 			E('div', { 'class': 'cq-grid' }, [kDl.node, kUl.node, kGm.node, kDr.node, kPr.node, kCl.node]),
@@ -774,6 +812,7 @@ return view.extend({
 					E('span', { 'style': 'font-size:14px;font-weight:700;' }, '局域网终端全维度实时流量与毫秒级热控'),
 					E('div', { 'class': 'cq-ctrls' }, [searchInp, sortSel])
 				]),
+				nssNoteEl,
 				E('div', { 'style': 'overflow-x:auto;' }, [
 					E('table', { 'class': 'cq-tbl' }, [
 						E('thead', {}, E('tr', {}, [
@@ -815,6 +854,9 @@ return view.extend({
 		o = s.option(form.Flag, 'mwan_flow_cap', _('多线单流防爆保护（单条大象流封顶单线带宽）'),
 			_('2 线及以上叠加时，通过 eBPF FLOW_CAP 将单条 TCP/UDP 下载流限制在单线带宽内，防止单连接把某一条校园网线路塞满拖慢游戏，同时多线程仍可跑满 N 线总速。'));
 		o.rmempty = false; o.default = '1'; o.depends('mwan_sync', '1');
+		o = s.option(form.Flag, 'nss_qdisc', _('启用高通 NSS 硬件上行整形与游戏快车道（qca-nss-qdisc）'),
+			_('在高通 NSS/ECM 硬件加速环境下自动在物理口部署 nssfq_codel 上行防缓冲膨胀树 + 64 包游戏/ICMP/VIP 快车道，并与 CampusMWAN 在线线路数自动联动扩缩容；非高通平台自动静默跳过。'));
+		o.rmempty = false; o.default = '1';
 		o = s.option(form.Flag, 'game_prio', _('启用 P0 电竞极速通道（无畏契约 / Deadlock / Steam / Vivox / ACK）')); o.rmempty = false;
 		o = s.option(form.Value, 'game_reserve_pct', _('检测到游戏活跃时动态预留带宽余量 (%)'),
 			_('游戏活跃期间自动压低大象流上限，游戏结束后 3 秒恢复 100% 满速。'));
@@ -842,7 +884,7 @@ return view.extend({
 		o = s.option(form.Value, 'rtt_thresh_ms', _('拥塞判定延迟抬升阈值 (+ΔRTT ms，默认 15)'));
 		o.datatype = 'range(5,200)'; o.default = '15'; o.depends('autorate', '1');
 		o = s.option(form.Value, 'reflectors', _('延迟探测反射节点 IP（逗号分隔）'));
-		o.default = '223.5.5.5,119.29.29.29,114.114.114.114';
+		o.default = '223.5.5.5,119.29.29.29,223.6.6.6';
 
 		s = m.section(form.GridSection, 'client', _('持久化单设备流控规则（保存即热更新 BPF Map）'));
 		s.addremove = true;
