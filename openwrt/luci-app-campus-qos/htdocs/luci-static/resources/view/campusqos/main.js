@@ -572,34 +572,26 @@ return view.extend({
 
 			// Top status strip
 			statusPill.className = 'cq-pill ' + (d.running ? 'ok' : 'warn');
-			if (!d.running) {
-				statusPill.lastChild.textContent = '引擎未运行';
-			} else if (nss.qdisc_active) {
-				statusPill.lastChild.textContent = 'eBPF + NSS 硬件协同 · ' + (d.iface || 'br-lan');
-			} else if (nss.ecm_active) {
-				statusPill.lastChild.textContent = 'eBPF + ECM 融合 · ' + (d.iface || 'br-lan');
-			} else {
-				statusPill.lastChild.textContent = 'eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan');
-			}
+			statusPill.lastChild.textContent = d.running ? ('eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
 
 			if (nss.qdisc_active) {
 				var ulM = (Number(nss.ul_kbit) || 0) / 1000;
 				var ulStr = ulM >= 100 ? ulM.toFixed(0) : (ulM === Math.floor(ulM) ? ulM.toFixed(0) : ulM.toFixed(1));
 				nssPill.style.display = '';
 				nssPill.className = 'cq-pill ok';
-				nssPill.lastChild.textContent = 'NSS 硬件整形 · ' + (nss.shaper_dev || 'eth0') + ' ↑' + ulStr + 'M' + (nss.fastlane ? ' · 游戏快车道' : '');
-				nssPill.title = '高通 qca-nss-qdisc 已在 ' + (nss.shaper_dev || 'eth0') + ' 激活（' + (nss.lanes ? 'DSA 双频分道，LAN 不限速' : '物理口直连整形') + ' · nssfq_codel' + (nss.fastlane ? ' + 64p 游戏/ICMP/VIP 快车道' : '') + '）';
+				nssPill.lastChild.textContent = '硬件加速已启用';
+				nssPill.title = '高通 NSS/ECM 硬件加速与整形运行中 · 接口 ' + (nss.shaper_dev || 'eth0') + ' · 实时上行 ↑' + ulStr + 'M（' + (nss.lanes ? 'DSA 双频分道，LAN 不限速' : '物理口直连') + (nss.fastlane ? ' · 游戏快车道已开启' : '') + '）';
 				nssNoteEl.style.display = 'flex';
-				nssNoteEl.textContent = '高通 NSS/ECM 硬件加速协同中：上方实时总速率、峰值与 60s 曲线已自动融合 NSS 硬件加速计数；上行防缓冲膨胀已由 ' + (nss.shaper_dev || 'eth0') + ' 硬件整形树（↑' + ulStr + ' Mbps' + (nss.fastlane ? ' + 64p 游戏/ICMP/VIP 快车道' : '') + '）接管。稳态大流走硬件直通不经 CPU，因此下方单终端表仅记录首包握手与未卸载流量。';
+				nssNoteEl.textContent = '硬件加速已启用（高通 NSS/ECM）：上方总速率、峰值与 60s 曲线已实时融合硬件计数，上行防缓冲膨胀由 ' + (nss.shaper_dev || 'eth0') + ' 硬件树（↑' + ulStr + ' Mbps' + (nss.fastlane ? ' + 游戏快车道' : '') + '）动态接管；稳态流直通硬件，下方单终端表仅记录首包握手与未卸载流量。';
 			} else if (nss.ecm_active) {
 				nssPill.style.display = '';
 				nssPill.className = 'cq-pill info';
-				nssPill.lastChild.textContent = nss.qdisc_capable ? 'NSS 硬件加速在线 · 遥测融合' : 'ECM 硬件加速在线 · 遥测融合';
+				nssPill.lastChild.textContent = '硬件加速已启用';
 				nssPill.title = nss.qdisc_capable
-					? '检测到高通 ECM 与 qca-nss-qdisc；在下方设置上行带宽上限并启用 NSS 硬件整形即可接管硬件上行流控。'
-					: '检测到高通 ECM 硬件加速；上方总速率已自动融合 WAN 硬件计数。';
+					? '高通 ECM 硬件加速运行中（总速率已融合硬件计数；可在下方设置上行上限以启用 NSS 硬件整形）'
+					: '高通 ECM 硬件加速运行中（总速率已融合硬件计数）';
 				nssNoteEl.style.display = 'flex';
-				nssNoteEl.textContent = '高通 ECM 硬件卸载已启用：上方总速率与 60s 曲线已自动融合硬件加速计数；' + (nss.qdisc_capable ? '如需启用 NSS 硬件防缓冲膨胀，请在下方设置上行上限并开启「高通 NSS 硬件上行整形」。' : '') + '稳态流直通硬件不经 CPU，下方单终端表仅记录握手与未卸载流量。';
+				nssNoteEl.textContent = '硬件加速已启用（高通 ECM）：上方总速率与 60s 曲线已实时融合硬件计数；稳态流直通硬件，下方单终端表仅记录首包握手与未卸载流量。';
 			} else {
 				nssPill.style.display = 'none';
 				nssNoteEl.style.display = 'none';
