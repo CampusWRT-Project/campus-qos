@@ -26,6 +26,24 @@ struct HistPoint {
     delta_rtt_x10: u64,
 }
 
+fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub struct RateTracker {
     prev_global: Option<(GlobalState, f64)>,
     prev_wan_totals: Option<((u64, u64, u64, u64, u64), f64)>,
@@ -243,8 +261,9 @@ impl RateTracker {
         let mut out = String::with_capacity(2048 + self.history.len() * 32 + rows.len() * 240);
         let _ = write!(
             out,
-            "{{\"ts\":{ts},\"uptime_s\":{uptime_s},\"pid\":{},\"iface\":\"{iface}\",\"config\":{{\"enabled\":{},\"dl_rate_bps\":{},\"ul_rate_bps\":{},\"eff_dl_bps\":{eff_dl_cap},\"eff_ul_bps\":{eff_ul_cap},\"game_prio\":{},\"game_reserve_pct\":{},\"game_active\":{},\"ecn_enabled\":{},\"burst_ms\":{}}},\"global\":{{\"dl_bps\":{dl_bps},\"ul_bps\":{ul_bps},\"peak_dl_bps\":{},\"peak_ul_bps\":{},\"rx_pps\":{rx_pps},\"tx_pps\":{tx_pps},\"game_pps\":{game_pps},\"peak_game_pps\":{},\"drop_pps\":{drop_pps},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"ack_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"per_ip_dl_dropped\":{},\"per_ip_ul_dropped\":{},\"global_dl_dropped\":{},\"global_ul_dropped\":{},\"ecn_marked\":{},\"bypassed_local\":{}}},\"proto\":{{\"tcp_bytes\":{},\"tcp_pkts\":{},\"udp_bytes\":{},\"udp_pkts\":{},\"icmp_pkts\":{},\"ipv6_bytes\":{},\"ipv6_pkts\":{}}},\"tiers\":{{\"p0_bytes\":{},\"p0_pkts\":{},\"media_bytes\":{},\"media_pkts\":{},\"p1_bytes\":{},\"p1_pkts\":{},\"p2_bytes\":{},\"p2_pkts\":{}}},\"pkt_sizes\":{{\"tiny\":{},\"small\":{},\"med\":{},\"large\":{}}},\"history\":[",
+            "{{\"ts\":{ts},\"uptime_s\":{uptime_s},\"pid\":{},\"iface\":\"{}\",\"config\":{{\"enabled\":{},\"dl_rate_bps\":{},\"ul_rate_bps\":{},\"eff_dl_bps\":{eff_dl_cap},\"eff_ul_bps\":{eff_ul_cap},\"game_prio\":{},\"game_reserve_pct\":{},\"game_active\":{},\"ecn_enabled\":{},\"burst_ms\":{}}},\"global\":{{\"dl_bps\":{dl_bps},\"ul_bps\":{ul_bps},\"peak_dl_bps\":{},\"peak_ul_bps\":{},\"rx_pps\":{rx_pps},\"tx_pps\":{tx_pps},\"game_pps\":{game_pps},\"peak_game_pps\":{},\"drop_pps\":{drop_pps},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"ack_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"per_ip_dl_dropped\":{},\"per_ip_ul_dropped\":{},\"global_dl_dropped\":{},\"global_ul_dropped\":{},\"ecn_marked\":{},\"bypassed_local\":{}}},\"proto\":{{\"tcp_bytes\":{},\"tcp_pkts\":{},\"udp_bytes\":{},\"udp_pkts\":{},\"icmp_pkts\":{},\"ipv6_bytes\":{},\"ipv6_pkts\":{}}},\"tiers\":{{\"p0_bytes\":{},\"p0_pkts\":{},\"media_bytes\":{},\"media_pkts\":{},\"p1_bytes\":{},\"p1_pkts\":{},\"p2_bytes\":{},\"p2_pkts\":{}}},\"pkt_sizes\":{{\"tiny\":{},\"small\":{},\"med\":{},\"large\":{}}},\"history\":[",
             std::process::id(),
+            json_esc(iface),
             cfg.enabled,
             cfg.dl_rate_bps,
             cfg.ul_rate_bps,
@@ -311,7 +330,7 @@ impl RateTracker {
             lat.jitter_ms,
             lat.loss_pct,
             lat.grade,
-            lat.reflector,
+            json_esc(&lat.reflector),
             lat.samples,
             if ar.enabled { "true" } else { "false" },
             ar.state,
@@ -360,7 +379,7 @@ impl RateTracker {
                 if nsnap.ecm_active { "true" } else { "false" },
                 if nsnap.qdisc_capable { "true" } else { "false" },
                 if nsnap.qdisc_active { "true" } else { "false" },
-                nsnap.shaper_dev,
+                json_esc(&nsnap.shaper_dev),
                 if nsnap.lanes { "true" } else { "false" },
                 nsnap.ul_kbit,
                 if nsnap.fastlane { "true" } else { "false" },
@@ -407,6 +426,9 @@ impl RateTracker {
 }
 
 pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
@@ -420,7 +442,14 @@ pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
         std::process::id()
     );
     let tmp = path.with_file_name(tmp_name);
-    fs::write(&tmp, data.as_bytes())?;
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(data.as_bytes())?;
+    drop(f);
     fs::rename(&tmp, path)?;
     Ok(())
 }

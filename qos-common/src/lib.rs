@@ -229,7 +229,7 @@ pub fn classify_p0_packet(
         return false;
     }
     if proto == 6 {
-        if payload_hint <= 72 {
+        if payload_hint == 0 {
             return true;
         }
         if is_gaming_port(6, sport) || is_gaming_port(6, dport) || custom_port_hit {
@@ -307,5 +307,11 @@ mod tests {
             last_game_ns > 0 && (base_ns + 500_000_000).saturating_sub(last_game_ns) < GAME_ACTIVE_WINDOW_NS,
             "25 consecutive UDP 7500 packets must set game_active"
         );
+    }
+
+    #[test]
+    fn tcp_small_payload_is_not_p0_fastlane() {
+        assert!(classify_p0_packet(6, 0, 50000, 443, PRIO_NORMAL, false));
+        assert!(!classify_p0_packet(6, 60, 50000, 443, PRIO_NORMAL, false));
     }
 }

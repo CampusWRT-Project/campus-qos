@@ -18,6 +18,28 @@ function read_lease_map() {
 	return m;
 }
 
+function parse_finite_num(raw, min_v, max_v) {
+	if (raw == null) return null;
+	const s = trim('' + raw);
+	if (!match(s, /^\d+(\.\d+)?$/)) return null;
+	const v = +s;
+	if (!(v >= min_v && v <= max_v)) return null;
+	return v;
+}
+
+function is_safe_speedtest_url(u) {
+	const m = match(u, /^https?:\/\/(\[[0-9A-Fa-f:]+\]|[^\/:]+)(:[0-9]{1,5})?(\/[A-Za-z0-9._:\/?&=+%-]*)?$/);
+	if (!m) return false;
+	const host = lc(m[1]);
+	if (host == 'localhost' || host == '0.0.0.0' || host == '[::]' || host == '[::1]')
+		return false;
+	if (match(host, /^(127|0)\./) || match(host, /^169\.254\./))
+		return false;
+	if (match(host, /^\[?fe80:/i) || match(host, /^\[?::1\]?$/))
+		return false;
+	return true;
+}
+
 const methods = {
 	stats: {
 		call: function() {
@@ -35,7 +57,8 @@ const methods = {
 					clients: []
 				};
 			}
-			data.running = (time() - (data.ts ?? 0)) < 10;
+			const age = time() - (data.ts ?? 0);
+			data.running = (age >= -5 && age < 10);
 			for (let c in (data.clients ?? [])) {
 				c.host = leases[c.ip] ?? '';
 			}
@@ -52,11 +75,13 @@ const methods = {
 		},
 		call: function(req) {
 			const ip = req.args?.ip ?? '';
-			const m = match(ip, /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+			const m = match(ip, /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/);
 			if (!m || +m[1] > 255 || +m[2] > 255 || +m[3] > 255 || +m[4] > 255)
 				return { ok: false, error: 'invalid ip' };
-			const dl = +(req.args?.dl_kbps ?? 0);
-			const ul = +(req.args?.ul_kbps ?? 0);
+			const dl = parse_finite_num(req.args?.dl_kbps ?? 0, 0, 10000000);
+			const ul = parse_finite_num(req.args?.ul_kbps ?? 0, 0, 10000000);
+			if (dl === null || ul === null)
+				return { ok: false, error: 'invalid rate range (0..10000000 KB/s)' };
 			let prio = req.args?.priority ?? 'normal';
 			if (prio != 'gaming' && prio != 'bulk') prio = 'normal';
 
@@ -87,9 +112,9 @@ const methods = {
 			mwan_flow_cap: -1
 		},
 		call: function(req) {
-			let dl = +(req.args?.dl_mbps ?? 0);
-			let ul = +(req.args?.ul_mbps ?? 0);
-			if (dl < 0 || dl > 10000 || ul < 0 || ul > 10000)
+			const dl = parse_finite_num(req.args?.dl_mbps ?? 0, 0, 10000);
+			const ul = parse_finite_num(req.args?.ul_mbps ?? 0, 0, 10000);
+			if (dl === null || ul === null)
 				return { ok: false, error: 'invalid bandwidth range (0..10000 Mbps)' };
 			const dl_s = sprintf('%.1f', dl);
 			const ul_s = sprintf('%.1f', ul);
@@ -118,7 +143,7 @@ const methods = {
 		call: function(req) {
 			const custom = trim('' + (req.args?.url ?? ''));
 			const urls = [];
-			if (custom != '' && match(custom, /^https?:\/\/[A-Za-z0-9._:\/?&=+%-]{6,220}$/)) {
+			if (custom != '' && length(custom) <= 228 && is_safe_speedtest_url(custom)) {
 				push(urls, { name: '自定义测速源', url: custom });
 			}
 			push(urls, { name: 'Cloudflare Edge', url: 'https://speed.cloudflare.com/__down?bytes=25000000' });
@@ -161,7 +186,7 @@ const methods = {
 					let sh_cmd = 'TMPD=$(mktemp -d /tmp/cq_st.XXXXXX); ';
 					for (let i = 0; i < length(mwan_wans); i++) {
 						const dev = mwan_wans[i].dev;
-						sh_cmd += `(curl -sS -L --interface '${dev}' --max-time 6 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' '${sq_url}' 2>/dev/null || echo '000 0 0 0') > "$TMPD/${i}" & `;
+						sh_cmd += `(curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 --interface '${dev}' -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' -- '${sq_url}' 2>/dev/null || echo '000 0 0 0') > "$TMPD/${i}" & `;
 					}
 					sh_cmd += 'wait; ';
 					for (let i = 0; i < length(mwan_wans); i++) {
@@ -235,11 +260,12 @@ const methods = {
 						};
 					}
 				}
+				return { ok: false, error: '多线测速源均不可达（请确认各出口外网连通或填写内网测速 URL）' };
 			}
 
 			for (let cand in urls) {
 				const sq_url = replace(cand.url, "'", "'\\''");
-				const p = popen(`curl -sS -L --max-time 6 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' '${sq_url}' 2>/dev/null`, 'r');
+				const p = popen(`curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' -- '${sq_url}' 2>/dev/null`, 'r');
 				if (!p) continue;
 				const out = trim(p.read('all') || '');
 				p.close();

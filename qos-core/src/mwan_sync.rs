@@ -63,7 +63,17 @@ pub fn poll_mwan_sync(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let raw = fs::read_to_string(&cfg.stats_path).ok();
+    // Use file mtime freshness as a monotonic-like guard against NTP clock jumps.
+    let mtime_fresh = fs::metadata(&cfg.stats_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mt| mt.elapsed().ok())
+        .is_some_and(|age| age.as_secs() <= MAX_STALE_SECS);
+    let raw = if mtime_fresh {
+        fs::read_to_string(&cfg.stats_path).ok()
+    } else {
+        None
+    };
     compute_mwan_sync(
         cfg,
         raw.as_deref(),

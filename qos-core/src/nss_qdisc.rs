@@ -713,21 +713,28 @@ fn is_valid_dev_token(dev: &str) -> bool {
 }
 
 fn parse_mwan_wan_devs(raw_json: &str) -> Vec<String> {
+    let head = raw_json.split("\"wans\":").next().unwrap_or(raw_json);
+    if !head.contains("\"enabled\":true") {
+        return Vec::new();
+    }
     let Some(wans_part) = raw_json.split("\"wans\":").nth(1) else {
         return Vec::new();
     };
     let mut devs = BTreeSet::new();
-    let mut rest = wans_part;
-    while let Some(idx) = rest.find("\"dev\":\"") {
-        let after = &rest[idx + 7..];
-        let Some(end) = after.find('"') else {
-            break;
-        };
-        let dev = &after[..end];
-        if is_valid_dev_token(dev) {
-            devs.insert(dev.to_string());
+    for obj in wans_part.split('{').skip(1) {
+        let entry = obj.split('}').next().unwrap_or(obj);
+        if entry.contains("\"enabled\":false") {
+            continue;
         }
-        rest = &after[end + 1..];
+        if let Some(idx) = entry.find("\"dev\":\"") {
+            let after = &entry[idx + 7..];
+            if let Some(end) = after.find('"') {
+                let dev = &after[..end];
+                if is_valid_dev_token(dev) {
+                    devs.insert(dev.to_string());
+                }
+            }
+        }
     }
     devs.into_iter().collect()
 }
@@ -755,10 +762,20 @@ fn parse_default_route_devs(proc_route: &str) -> Vec<String> {
 }
 
 fn discover_wan_devs(mwan_stats_path: &Path) -> Vec<String> {
-    if let Ok(raw) = fs::read_to_string(mwan_stats_path) {
-        let devs = parse_mwan_wan_devs(&raw);
-        if !devs.is_empty() {
-            return devs;
+    let fresh = fs::metadata(mwan_stats_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mt| mt.elapsed().ok())
+        .is_some_and(|age| age <= Duration::from_secs(15));
+    if fresh {
+        if let Ok(raw) = fs::read_to_string(mwan_stats_path) {
+            let devs: Vec<String> = parse_mwan_wan_devs(&raw)
+                .into_iter()
+                .filter(|d| Path::new(&format!("/sys/class/net/{d}")).exists())
+                .collect();
+            if !devs.is_empty() {
+                return devs;
+            }
         }
     }
     if let Ok(route) = fs::read_to_string("/proc/net/route") {
@@ -769,14 +786,26 @@ fn discover_wan_devs(mwan_stats_path: &Path) -> Vec<String> {
 
 fn sysfs_lowers(dev: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(format!("/sys/class/net/{dev}")) else {
-        return out;
-    };
-    for e in entries.flatten() {
-        if let Some(name) = e.file_name().to_str() {
-            if let Some(lower) = name.strip_prefix("lower_") {
-                if is_valid_dev_token(lower) {
-                    out.push(lower.to_string());
+    if let Ok(entries) = fs::read_dir(format!("/sys/class/net/{dev}")) {
+        for e in entries.flatten() {
+            if let Some(name) = e.file_name().to_str() {
+                if let Some(lower) = name.strip_prefix("lower_") {
+                    if is_valid_dev_token(lower) {
+                        out.push(lower.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() && dev.starts_with("pppoe-") {
+        if let Ok(pppoe) = fs::read_to_string("/proc/net/pppoe") {
+            // Best-effort match: /proc/net/pppoe lists Id Address Device
+            for line in pppoe.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if let Some(&under) = cols.get(2) {
+                    if is_valid_dev_token(under) && !out.iter().any(|x| x == under) {
+                        out.push(under.to_string());
+                    }
                 }
             }
         }

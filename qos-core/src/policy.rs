@@ -71,6 +71,9 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("client ") {
+            if out.clients.len() >= 256 {
+                continue;
+            }
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() >= 3 {
                 if let Ok(ip) = parts[0].parse::<Ipv4Addr>() {

@@ -27,9 +27,44 @@ EOF
 		*.*.*.*) return 1 ;;
 	esac
 	for o in "$o1" "$o2" "$o3" "$o4"; do
+		case "$o" in
+			""|0[0-9]*) return 1 ;;
+		esac
 		[ "$o" -ge 0 ] 2>/dev/null && [ "$o" -le 255 ] 2>/dev/null || return 1
 	done
 	return 0
+}
+
+_prefix_to_mask() {
+	local p="$1" i=0 o mask=""
+	case "$p" in
+		""|*[!0-9]*) return 1 ;;
+	esac
+	[ "$p" -ge 0 ] && [ "$p" -le 32 ] || return 1
+	while [ "$i" -lt 4 ]; do
+		if [ "$p" -ge 8 ]; then
+			o=255
+			p=$((p - 8))
+		elif [ "$p" -gt 0 ]; then
+			o=$(( (256 - (1 << (8 - p))) & 255 ))
+			p=0
+		else
+			o=0
+		fi
+		mask="${mask}${mask:+.}${o}"
+		i=$((i + 1))
+	done
+	printf '%s' "$mask"
+}
+
+_sanitize_iface() {
+	local v
+	v="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._@-')"
+	case "$v" in
+		""|.|..) printf '' ; return 1 ;;
+	esac
+	[ "${#v}" -le 15 ] || { printf '' ; return 1; }
+	printf '%s' "$v"
 }
 
 _sanitize_uint() {
@@ -47,15 +82,23 @@ _qos_bridger_sync() {
 	local iface="$1"
 	local shaping_active="$2"
 	[ -f /etc/config/bridger ] || return 0
-	[ "$shaping_active" = "1" ] || return 0
 	local cur_bl
 	cur_bl="$(uci -q get bridger.@defaults[0].blacklist 2>/dev/null || true)"
-	case " ${cur_bl} " in
-		*" ${iface} "*) return 0 ;;
-	esac
-	# Prevent bridger_input on slave DSA/Wi-Fi ports from short-circuiting shaped flows past br-lan TCX.
-	uci -q add_list "bridger.@defaults[0].blacklist=${iface}" && uci -q commit bridger
-	[ -x /etc/init.d/bridger ] && /etc/init.d/bridger reload >/dev/null 2>&1 || true
+	if [ "$shaping_active" = "1" ]; then
+		case " ${cur_bl} " in
+			*" ${iface} "*) return 0 ;;
+		esac
+		# Prevent bridger_input on slave DSA/Wi-Fi ports from short-circuiting shaped flows past br-lan TCX.
+		uci -q add_list "bridger.@defaults[0].blacklist=${iface}" && uci -q commit bridger
+		[ -x /etc/init.d/bridger ] && /etc/init.d/bridger reload >/dev/null 2>&1 || true
+	else
+		case " ${cur_bl} " in
+			*" ${iface} "*)
+				uci -q del_list "bridger.@defaults[0].blacklist=${iface}" && uci -q commit bridger
+				[ -x /etc/init.d/bridger ] && /etc/init.d/bridger reload >/dev/null 2>&1 || true
+				;;
+		esac
+	fi
 }
 
 _write_client_rule() {
@@ -77,7 +120,7 @@ _write_client_rule() {
 	if [ "$dl" -gt 0 ] || [ "$ul" -gt 0 ] || [ "$prio" != "normal" ]; then
 		QOS_HAS_CLIENT_SHAPING=1
 	fi
-	printf 'client %s %s %s %s\n' "$ip" "$dl" "$ul" "$prio" >> "${QOS_POLICY}.tmp"
+	printf 'client %s %s %s %s\n' "$ip" "$dl" "$ul" "$prio" >> "$QOS_POLICY_TMP"
 }
 
 qos_generate_policy() {
@@ -88,6 +131,8 @@ qos_generate_policy() {
 	config_load campusqos
 	config_get_bool enabled main enabled 1
 	config_get iface main iface "br-lan"
+	iface="$(_sanitize_iface "$iface")"
+	[ -n "$iface" ] || iface="br-lan"
 	config_get dl_mbps main dl_mbps "0"
 	config_get ul_mbps main ul_mbps "0"
 	config_get_bool mwan_sync main mwan_sync 0
@@ -115,20 +160,11 @@ qos_generate_policy() {
 		local lan_subnet="" prefix=""
 		network_get_subnet lan_subnet lan
 		prefix="${lan_subnet#*/}"
-		case "$prefix" in
-			8)  lan_mask="255.0.0.0" ;;
-			16) lan_mask="255.255.0.0" ;;
-			20) lan_mask="255.255.240.0" ;;
-			22) lan_mask="255.255.252.0" ;;
-			23) lan_mask="255.255.254.0" ;;
-			24) lan_mask="255.255.255.0" ;;
-			25) lan_mask="255.255.255.128" ;;
-			26) lan_mask="255.255.255.192" ;;
-			*)  lan_mask="255.255.255.0" ;;
-		esac
+		lan_mask="$(_prefix_to_mask "$prefix" 2>/dev/null || echo "255.255.255.0")"
 	fi
 
 	mkdir -p "$QOS_DIR"
+	QOS_POLICY_TMP="${QOS_POLICY}.tmp.$$"
 	{
 		printf 'enabled=%s\n' "$(_sanitize_uint "$enabled")"
 		printf 'lan_ip=%s\n' "$(_sanitize_line "$lan_ip")"
@@ -150,14 +186,14 @@ qos_generate_policy() {
 		printf 'ul_max_mbps=%s\n' "$(_sanitize_line "$ul_max")"
 		printf 'rtt_thresh_ms=%s\n' "$(_sanitize_line "$rtt_thresh")"
 		printf 'reflectors=%s\n' "$(_sanitize_line "$reflectors")"
-	} > "${QOS_POLICY}.tmp"
+	} > "$QOS_POLICY_TMP"
 
 	QOS_HAS_CLIENT_SHAPING=0
 	config_foreach _write_client_rule client
-	mv -f "${QOS_POLICY}.tmp" "$QOS_POLICY"
+	mv -f "$QOS_POLICY_TMP" "$QOS_POLICY"
 
 	local shaping_active=0
-	if [ "$QOS_HAS_CLIENT_SHAPING" = "1" ]; then
+	if [ "$QOS_HAS_CLIENT_SHAPING" = "1" ] || [ "$autorate" = "1" ]; then
 		shaping_active=1
 	elif [ "${dl_mbps:-0}" != "0" ] && [ "${dl_mbps:-0}" != "0.0" ]; then
 		shaping_active=1
@@ -175,7 +211,10 @@ start_service() {
 	[ -x "$QOS_BIN" ] && [ -s "$QOS_EBPF" ] || return 0
 
 	config_get iface main iface "br-lan"
+	iface="$(_sanitize_iface "$iface")"
+	[ -n "$iface" ] || iface="br-lan"
 	qos_generate_policy
+	printf '%s\n' "$iface" > "${QOS_DIR}/active_iface"
 
 	procd_open_instance "qos"
 	procd_set_param command "$QOS_BIN" \
@@ -192,27 +231,46 @@ start_service() {
 }
 
 stop_service() {
+	local iface
+	iface="$(cat "${QOS_DIR}/active_iface" 2>/dev/null || uci -q get campusqos.main.iface || echo br-lan)"
+	iface="$(_sanitize_iface "$iface")"
+	[ -n "$iface" ] && _qos_bridger_sync "$iface" 0
+	rm -f "${QOS_DIR}/active_iface" "$QOS_STATS"
+
 	# Safety net if qos-core was SIGKILLed before running its clean NSS qdisc teardown:
 	# only touch tc root qdisc if our own nft table was left behind (never touch external SQM).
 	if nft list table inet campusqos_nss >/dev/null 2>&1; then
 		nft delete table inet campusqos_nss 2>/dev/null || true
 		[ -w /sys/kernel/debug/ecm/ecm_db/defunct_all ] && \
 			printf '1\n' > /sys/kernel/debug/ecm/ecm_db/defunct_all 2>/dev/null || true
-		local dev
-		for dev in eth0 wan; do
-			if tc qdisc show dev "$dev" 2>/dev/null | grep -q 'nssfq_codel 10:'; then
-				tc qdisc del dev "$dev" root 2>/dev/null || true
-			fi
+		local path dev qout
+		for path in /sys/class/net/*; do
+			[ -e "$path" ] || continue
+			dev="${path##*/}"
+			qout="$(tc qdisc show dev "$dev" 2>/dev/null || true)"
+			case "$qout" in
+				*'nssfq_codel 10:'*|*'nsstbl'*)
+					tc qdisc del dev "$dev" root 2>/dev/null || true
+					;;
+			esac
 		done
 	fi
 }
 
 reload_service() {
 	config_load campusqos
-	local enabled
+	local enabled iface prev_iface
 	config_get_bool enabled main enabled 1
 	if [ "$enabled" != "1" ]; then
 		stop
+		return 0
+	fi
+	config_get iface main iface "br-lan"
+	iface="$(_sanitize_iface "$iface")"
+	[ -n "$iface" ] || iface="br-lan"
+	prev_iface="$(cat "${QOS_DIR}/active_iface" 2>/dev/null || true)"
+	if [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
+		restart
 		return 0
 	fi
 	qos_generate_policy

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -82,6 +82,7 @@ pub fn bufferbloat_grade(delta_ms: f64, samples: u64) -> &'static str {
 struct ProbeState {
     recent_rtts: VecDeque<f64>,
     recent_ok: VecDeque<bool>,
+    base_by_ip: HashMap<Ipv4Addr, f64>,
     base_ms: f64,
     prev_rtt: f64,
     jitter_ms: f64,
@@ -103,17 +104,19 @@ impl ProbeState {
             }
             self.recent_rtts.push_back(rtt);
 
-            if self.base_ms <= 0.0 || rtt < self.base_ms {
-                // Fast downward adaptation when link clears
-                self.base_ms = if self.base_ms <= 0.0 {
+            // Track baseline RTT per reflector so failing over to a farther reflector
+            // never triggers a false bufferbloat backoff.
+            let entry = self.base_by_ip.entry(reflector).or_insert(0.0);
+            if *entry <= 0.0 || rtt < *entry {
+                *entry = if *entry <= 0.0 {
                     rtt
                 } else {
-                    self.base_ms * 0.75 + rtt * 0.25
+                    *entry * 0.75 + rtt * 0.25
                 };
             } else {
-                // Very slow upward drift to track permanent routing changes without absorbing bufferbloat
-                self.base_ms = self.base_ms * 0.995 + rtt * 0.005;
+                *entry = *entry * 0.995 + rtt * 0.005;
             }
+            self.base_ms = *entry;
 
             if self.prev_rtt > 0.0 {
                 let d = (rtt - self.prev_rtt).abs();
