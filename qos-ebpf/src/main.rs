@@ -687,13 +687,15 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             burst_horizon_ns
         };
         let flow_rate = effective_flow_rate(is_download, global_rate, scale_pct);
-        let fhash = hash_ipv4_flow(
-            proto,
-            read_be32(&hdr, ETH_HDR_LEN + 20),
-            read_be32(&hdr, ETH_HDR_LEN + 36),
-            sport,
-            dport,
-        );
+        let src_fold = read_be32(&hdr, ETH_HDR_LEN + 8)
+            ^ read_be32(&hdr, ETH_HDR_LEN + 12).rotate_left(7)
+            ^ read_be32(&hdr, ETH_HDR_LEN + 16).rotate_left(13)
+            ^ read_be32(&hdr, ETH_HDR_LEN + 20).rotate_left(19);
+        let dst_fold = read_be32(&hdr, ETH_HDR_LEN + 24)
+            ^ read_be32(&hdr, ETH_HDR_LEN + 28).rotate_left(7)
+            ^ read_be32(&hdr, ETH_HDR_LEN + 32).rotate_left(13)
+            ^ read_be32(&hdr, ETH_HDR_LEN + 36).rotate_left(19);
+        let fhash = hash_ipv4_flow(proto, src_fold, dst_fold, sport, dport);
         let flow_verdict = check_flow_edt(fhash, now, pkt_len, flow_rate, eff_horizon);
         if flow_verdict == EDT_DROP {
             unsafe {

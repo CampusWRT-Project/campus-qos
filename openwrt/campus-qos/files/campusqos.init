@@ -230,7 +230,17 @@ start_service() {
 	procd_close_instance
 }
 
-stop_service() {
+service_stopped() {
+	local n=0
+	while pidof qos-core >/dev/null 2>&1 && [ "$n" -lt 30 ]; do
+		if command -v usleep >/dev/null 2>&1; then
+			usleep 100000
+			n=$((n + 1))
+		else
+			sleep 1
+			n=$((n + 10))
+		fi
+	done
 	local iface
 	iface="$(cat "${QOS_DIR}/active_iface" 2>/dev/null || uci -q get campusqos.main.iface || echo br-lan)"
 	iface="$(_sanitize_iface "$iface")"

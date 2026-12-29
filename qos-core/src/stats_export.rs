@@ -52,6 +52,7 @@ pub struct RateTracker {
     hw_rx_pkts: u64,
     hw_tx_pkts: u64,
     prev_clients: HashMap<u32, (u64, u64, u64, u64, u64)>, // (rx_b, tx_b, rx_p, tx_p, game_p)
+    client_last_seen_s: HashMap<u32, f64>,
     peak_dl_bps: u64,
     peak_ul_bps: u64,
     peak_game_pps: u64,
@@ -68,6 +69,7 @@ impl RateTracker {
             hw_rx_pkts: 0,
             hw_tx_pkts: 0,
             prev_clients: HashMap::new(),
+            client_last_seen_s: HashMap::new(),
             peak_dl_bps: 0,
             peak_ul_bps: 0,
             peak_game_pps: 0,
@@ -216,28 +218,44 @@ impl RateTracker {
         }
         let mut rows = Vec::with_capacity(clients.len());
         let mut next_prev = HashMap::with_capacity(clients.len());
+        let mut next_last_seen_s = HashMap::with_capacity(clients.len());
         for &(ip_u32, st) in clients {
-            let (rx_bps, tx_bps, crx_pps, ctx_pps, gpps) =
+            let (rx_bps, tx_bps, crx_pps, ctx_pps, gpps, active_now) =
                 if let Some(&(prx, ptx, prxp, ptxp, pgm)) = self.prev_clients.get(&ip_u32) {
+                    let changed = st.rx_bytes != prx
+                        || st.tx_bytes != ptx
+                        || st.rx_pkts != prxp
+                        || st.tx_pkts != ptxp;
                     (
                         (st.rx_bytes.saturating_sub(prx) as f64 / dt) as u64,
                         (st.tx_bytes.saturating_sub(ptx) as f64 / dt) as u64,
                         (st.rx_pkts.saturating_sub(prxp) as f64 / dt) as u64,
                         (st.tx_pkts.saturating_sub(ptxp) as f64 / dt) as u64,
                         (st.game_pkts.saturating_sub(pgm) as f64 / dt) as u64,
+                        changed,
                     )
                 } else {
-                    (0, 0, 0, 0, 0)
+                    (0, 0, 0, 0, 0, true)
                 };
             next_prev.insert(
                 ip_u32,
                 (st.rx_bytes, st.tx_bytes, st.rx_pkts, st.tx_pkts, st.game_pkts),
             );
+            let last_s = if active_now {
+                now_mono_s
+            } else {
+                self.client_last_seen_s
+                    .get(&ip_u32)
+                    .copied()
+                    .unwrap_or(now_mono_s)
+            };
+            next_last_seen_s.insert(ip_u32, last_s);
+            let mono_ago_s = (now_mono_s - last_s).max(0.0) as u64;
             let pol = policies.get(&ip_u32).copied().unwrap_or_default();
             let ago_s = if gs.last_now_ns > st.last_seen_ns {
-                (gs.last_now_ns - st.last_seen_ns) / 1_000_000_000
+                ((gs.last_now_ns - st.last_seen_ns) / 1_000_000_000).min(mono_ago_s)
             } else {
-                0
+                mono_ago_s
             };
             rows.push(Row {
                 ip_u32,
@@ -252,6 +270,7 @@ impl RateTracker {
             });
         }
         self.prev_clients = next_prev;
+        self.client_last_seen_s = next_last_seen_s;
         rows.sort_by(|a, b| {
             (b.rx_bps + b.tx_bps)
                 .cmp(&(a.rx_bps + a.tx_bps))
@@ -452,4 +471,52 @@ pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
     drop(f);
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_mode_ago_s_tracks_counter_activity() {
+        let mut tracker = RateTracker::new();
+        let cfg = GlobalConfig::default(); // dl_rate_bps == 0, ul_rate_bps == 0
+        let policies = HashMap::new();
+        let lat = LatencySnapshot::default();
+        let ar = AutoRateStatus {
+            enabled: false,
+            state: "idle",
+            cur_dl_bps: 0,
+            cur_ul_bps: 0,
+            dl_min_bps: 0,
+            dl_max_bps: 0,
+            ul_min_bps: 0,
+            ul_max_bps: 0,
+            rtt_thresh_ms: 15.0,
+            adjustments: 0,
+        };
+        let mwan = MwanSyncSnapshot::default();
+        let ip = u32::from(Ipv4Addr::new(192, 168, 100, 10));
+
+        let mut gs = GlobalState::default();
+        gs.last_now_ns = 10_000_000_000;
+        let mut st = ClientState::default();
+        st.last_seen_ns = 10_000_000_000;
+        st.rx_bytes = 1000;
+        st.rx_pkts = 1;
+
+        let _ = tracker.render_json("br-lan", 1, 10.0, &cfg, &gs, &policies, &[(ip, st)], &lat, &ar, &mwan, None, None, None);
+
+        // Advance kernel global clock (e.g. from a game packet on another client) while monitor-mode st.last_seen_ns stays frozen.
+        gs.last_now_ns = 100_000_000_000;
+        st.rx_bytes = 2500;
+        st.rx_pkts = 2;
+        let (j_active, ..) = tracker.render_json("br-lan", 91, 100.0, &cfg, &gs, &policies, &[(ip, st)], &lat, &ar, &mwan, None, None, None);
+        assert!(j_active.contains("\"ago_s\":0"), "active client must report ago_s=0, got: {j_active}");
+
+        // Idle for 7 seconds with no counter change -> ago_s advances to 7.
+        gs.last_now_ns = 107_000_000_000;
+        let (j_idle, ..) = tracker.render_json("br-lan", 98, 107.0, &cfg, &gs, &policies, &[(ip, st)], &lat, &ar, &mwan, None, None, None);
+        assert!(j_idle.contains("\"ago_s\":7"), "idle client must report ago_s=7, got: {j_idle}");
+    }
 }

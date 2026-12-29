@@ -311,6 +311,9 @@ fn main() {
 
     nss_qdisc.teardown();
     probe_shutdown.store(true, Ordering::SeqCst);
+    if let Some(ref stats_path) = cli.stats_file {
+        let _ = std::fs::remove_file(stats_path);
+    }
     let gs = engine.read_global_state();
     eprintln!(
         "[qos-core] shutdown: rx={} B ({} pkts), tx={} B ({} pkts), game_pkts={}, dl_dropped={}, ul_dropped={}",

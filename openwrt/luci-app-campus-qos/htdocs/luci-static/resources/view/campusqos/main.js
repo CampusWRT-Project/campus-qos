@@ -360,10 +360,17 @@ return view.extend({
 		};
 	},
 
-	_schedulePoll: function(refreshFn) {
+	_schedulePoll: function(refreshFn, hostEl) {
+		if (hostEl) this._hostEl = hostEl;
+		var targetEl = hostEl || this._hostEl;
 		if (this._pollFn) poll.remove(this._pollFn);
 		var self = this;
 		this._pollFn = function() {
+			if (targetEl && !document.body.contains(targetEl)) {
+				poll.remove(self._pollFn);
+				self._pollFn = null;
+				return Promise.resolve();
+			}
 			if (self._paused || document.hidden) return Promise.resolve();
 			return refreshFn();
 		};
@@ -824,7 +831,7 @@ return view.extend({
 
 		if (initial && initial.data)
 			updateUI(initial.data, initial.rtt || 0);
-		this._schedulePoll(doRefresh);
+		this._schedulePoll(doRefresh, dashboardNode);
 
 		var m = new form.Map('campusqos');
 		var s = m.section(form.NamedSection, 'main', '_dash');

@@ -28,14 +28,14 @@ function parse_finite_num(raw, min_v, max_v) {
 }
 
 function is_safe_speedtest_url(u) {
-	const m = match(u, /^https?:\/\/(\[[0-9A-Fa-f:]+\]|[^\/:]+)(:[0-9]{1,5})?(\/[A-Za-z0-9._:\/?&=+%-]*)?$/);
+	const m = match(u, /^https?:\/\/(\[[0-9A-Fa-f:]+\]|[^\/:@]+)(:[0-9]{1,5})?(\/[A-Za-z0-9._:\/?&=+%-]*)?$/);
 	if (!m) return false;
 	const host = lc(m[1]);
 	if (host == 'localhost' || host == '0.0.0.0' || host == '[::]' || host == '[::1]')
 		return false;
 	if (match(host, /^(127|0)\./) || match(host, /^169\.254\./))
 		return false;
-	if (match(host, /^\[?fe80:/i) || match(host, /^\[?::1\]?$/))
+	if (match(host, /^\[?fe80:/i) || match(host, /^\[?::1\]?$/) || match(host, /^\[?::ffff:(127|0)\./i) || match(host, /^\[?::ffff:169\.254\./i))
 		return false;
 	return true;
 }
@@ -186,11 +186,11 @@ const methods = {
 					let sh_cmd = 'TMPD=$(mktemp -d /tmp/cq_st.XXXXXX); ';
 					for (let i = 0; i < length(mwan_wans); i++) {
 						const dev = mwan_wans[i].dev;
-						sh_cmd += `(curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 --interface '${dev}' -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' -- '${sq_url}' 2>/dev/null || echo '000 0 0 0') > "$TMPD/${i}" & `;
+						sh_cmd += `(curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 --interface '${dev}' -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}\\n' -- '${sq_url}' 2>/dev/null || true) > "$TMPD/${i}" & `;
 					}
 					sh_cmd += 'wait; ';
 					for (let i = 0; i < length(mwan_wans); i++) {
-						sh_cmd += `printf '%d ' ${i}; cat "$TMPD/${i}"; echo ""; `;
+						sh_cmd += `printf '%d ' ${i}; [ -s "$TMPD/${i}" ] && cat "$TMPD/${i}" || echo '000 0 0 0'; `;
 					}
 					sh_cmd += 'rm -rf "$TMPD"';
 
@@ -265,7 +265,7 @@ const methods = {
 
 			for (let cand in urls) {
 				const sq_url = replace(cand.url, "'", "'\\''");
-				const p = popen(`curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}' -- '${sq_url}' 2>/dev/null`, 'r');
+				const p = popen(`curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}\\n' -- '${sq_url}' 2>/dev/null || true`, 'r');
 				if (!p) continue;
 				const out = trim(p.read('all') || '');
 				p.close();
