@@ -1,0 +1,279 @@
+use crate::{
+    apply::Operation,
+    measurement::{Ecn, Sample},
+    mwan_snapshot::MwanSnapshot,
+    records,
+};
+use serde_json::{json, Value};
+use std::{io, path::Path};
+
+pub struct Publication<'a> {
+    pub op: &'a Operation,
+    pub seq: u32,
+    pub revision: u64,
+    pub errors: u64,
+    pub pressure: &'static str,
+    pub ecn: Option<Ecn>,
+    pub at: u64,
+    pub sample: Sample,
+    pub snapshot: Option<&'a MwanSnapshot>,
+    pub sync: &'static str,
+}
+
+fn counters(section: &mut Value, skip: &[&str]) {
+    let Some(map) = section.as_object_mut() else {
+        return;
+    };
+    let values = map
+        .iter()
+        .filter(|(k, _)| {
+            !skip.contains(&k.as_str()) && !k.ends_with("_bps") && !k.ends_with("_pps")
+        })
+        .filter_map(|(k, v)| Some((k.clone(), Value::String(v.as_u64()?.to_string()))))
+        .collect();
+    map.insert("counters_u64".into(), Value::Object(values));
+}
+
+impl Publication<'_> {
+    fn render(&self, legacy: &str) -> io::Result<String> {
+        let mut v: Value = serde_json::from_str(legacy)?;
+        let op = self.op;
+        let s = self.sample;
+        let e = self.snapshot.and_then(|x| x.epoch.as_ref());
+        let sample_valid = s.rates.is_some();
+        let applied = op.applied == Some(op.desired);
+        let now = records::now_ms();
+        let active = v["config"]["game_active"] == true;
+        let mut floor = false;
+        for (dir, key) in [("down", "dl"), ("up", "ul")] {
+            let cap = v["config"][format!("{key}_rate_bps")].as_u64().unwrap_or(0);
+            let eff = v["config"][format!("eff_{key}_bps")].as_u64().unwrap_or(0);
+            let keep = 100
+                - v["config"]["game_reserve_pct"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(50);
+            let limited = active && cap > 0 && u128::from(cap) * u128::from(keep) / 100 < 125000;
+            floor |= limited;
+            let bytes = s
+                .totals
+                .map(|pair| if dir == "up" { pair.1 } else { pair.0 });
+            let rate = s
+                .rates
+                .map(|pair| if dir == "up" { pair.1 } else { pair.0 });
+            let cap_known = cap > 0 && applied;
+            let source = s.source;
+            let trusted = s.actuator && !limited;
+            let media = if dir == "up" {
+                "unsupported"
+            } else {
+                "unknown"
+            };
+            v["directions"][dir] = json!({"counter_source":source,"coverage_state":s.coverage,"valid":sample_valid,"reason":s.reason,
+                "scope":if source=="tc"{"lan_tc"}else{"wan_device"},"counter_id":if source=="none"{None}else{Some(source)},
+                "ifindex":if source=="tc"{v["ifindex"].clone()}else{Value::Null},"path_epoch":s.path_epoch,
+                "monotonic_ms":self.at,"interval_ms":s.interval,"bytes_total":bytes,"bytes_per_s":rate,
+                "counters_u64":{"bytes_total":bytes.map(|n|n.to_string())},
+                "actuator":if cap>0{"tc"}else{"monitor"},"actuator_verified":trusted,
+                "requested_Bps":cap,"applied_Bps":applied.then_some(cap),"ordinary_Bps":cap_known.then_some(eff),
+                "backend":"cpu","guarantee":if cap==0{"monitor"}else if trusted{"police"}else{"unknown"},
+                "low_rate_floor_active":limited,"media":{"coverage_state":media},"native_ipv6_host":{"coverage_state":"unsupported"}});
+            v["global"][format!("{key}_bps")] = json!(rate);
+        }
+        let ul = v["config"]["ul_rate_bps"].as_u64().unwrap_or(0);
+        if v["nss_offload"].is_object() {
+            v["nss_offload"]["rate_supported"] = json!(ul == 0 || ul >= 125_000);
+            v["nss_offload"]["requested_Bps"] = json!(ul);
+        }
+        if !sample_valid {
+            for k in ["rx_pps", "tx_pps", "game_pps", "drop_pps"] {
+                v["global"][k] = Value::Null;
+            }
+            v["history"] = json!([]);
+        }
+        for k in ["global", "tiers", "proto", "pkt_sizes"] {
+            counters(&mut v[k], &[]);
+        }
+        if let Some(rows) = v["clients"].as_array_mut() {
+            for row in rows {
+                counters(row, &["ago_s"]);
+                if row["rates_valid"] != true || !sample_valid {
+                    row["rates_valid"] = false.into();
+                    for k in ["rx_bps", "tx_bps", "rx_pps", "tx_pps", "game_pps"] {
+                        row[k] = Value::Null;
+                    }
+                }
+            }
+        }
+        if s.reason == "missing_counters" {
+            for name in ["global", "proto", "tiers", "pkt_sizes"] {
+                if let Some(fields) = v[name].as_object_mut() {
+                    for value in fields.values_mut() {
+                        if let Some(nested) = value.as_object_mut() {
+                            for total in nested.values_mut() {
+                                *total = Value::Null;
+                            }
+                        } else {
+                            *value = Value::Null;
+                        }
+                    }
+                }
+            }
+        }
+        for (parent, key) in [("autorate", "adjustments"), ("tuner", "irq_migrations")] {
+            if let Some(n) = v[parent][key].as_u64() {
+                v[parent]["counters_u64"][key] = json!(n.to_string());
+            }
+        }
+        let degraded = v["degraded"] == true || !sample_valid || floor || self.pressure != "normal";
+        let reason = if !applied {
+            "unverified_policy"
+        } else if floor {
+            "v2_rate_floor"
+        } else if self.pressure != "normal" {
+            "pressure"
+        } else {
+            s.reason
+        };
+        let ecn = self.ecn.filter(|_| applied);
+        let header = json!({"schema_version":2,"producer":"campus-qos","role":"main","boot_id":op.boot,"instance_id":op.instance,
+            "instance_start_ms":op.started,"seq":self.seq,"monotonic_ms":self.at,"published_ms":now,"interval_ms":v["stats_interval_ms"],
+            "valid_for_ms":5000,"operation_id":applied.then_some(&op.id),"applied_generation":if applied{op.applied}else{None},
+            "owner_generation":op.owner,"topology_generation":op.topology,"degraded":degraded,"reason":reason,
+            "coverage_state":s.coverage,"counter_source":s.source,"validity":{"topology":self.sync=="ok"||self.sync=="standalone",
+                "capacity":self.sync=="ok","counters":sample_valid,"links":v["degraded"]==false,"clients":v["clients_valid"]},
+            "rate_revision":self.revision,"mwan_instance_id":e.map(|x|&x.instance),"mwan_applied_generation":e.map(|x|x.generation),
+            "mwan_age_ms":e.and_then(|x|self.at.checked_sub(x.sampled)),"sync_reason":self.sync,"media_generation":null,
+            "ecn_policy":ecn.map_or("unknown", |e| e.policy),"effective_ecn_owner":ecn.map_or("unknown", |e| e.owner),
+            "clear_ecn_effective":ecn.map(|e| e.clear),"pressure":self.pressure,"low_rate_floor_active":floor,"abi_version":2,"cas_guarantee":"unsupported",
+            "guard_upload_media":{"coverage_state":"unsupported"},"client_scope":"tc_only","export_errors":self.errors,
+            "counters_u64":{"export_errors":self.errors.to_string(),"probe_sequence":v["probe_sequence"].as_u64().map(|n|n.to_string())}});
+        if let (Some(object), Value::Object(fields)) = (v.as_object_mut(), header) {
+            object.extend(fields);
+        }
+        if let Some(id) = op.reload_id.as_ref().filter(|_| applied) {
+            v["reload_id"] = json!(id);
+        }
+        if let Some(failures) = v["reflector_failures"].as_object() {
+            let strings = failures
+                .iter()
+                .filter_map(|(ip, n)| Some((ip.clone(), json!(n.as_u64()?.to_string()))))
+                .collect();
+            v["counters_u64"]["reflector_failures"] = Value::Object(strings);
+        }
+        if self.snapshot.is_none() {
+            for key in [
+                "healthy_wans",
+                "configured_wans",
+                "effective_healthy_wans",
+                "effective_configured_wans",
+            ] {
+                v["mwan"][key] = Value::Null;
+            }
+        }
+        if v["clients_valid"] != true {
+            v["observed_clients"] = Value::Null;
+        }
+        let mut returned = v["returned_clients"].as_u64().unwrap_or(0);
+        loop {
+            v["returned_clients"] = json!(returned);
+            v["omitted"] = json!(v["observed_clients"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(returned));
+            let data = v.to_string();
+            if data.len() <= 65536 {
+                return Ok(data);
+            }
+            if returned == 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            returned = returned.saturating_sub(8);
+            if let Some(rows) = v["clients"].as_array_mut() {
+                rows.truncate(returned as usize);
+            }
+        }
+    }
+    pub fn write(&self, path: &Path, legacy: &str) -> io::Result<()> {
+        records::write_atomic(path, &self.render(legacy)?, 65536)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn p1_v2_unknown_floor_and_exact_totals() {
+        let op = Operation::fixture();
+        let sample = Sample {
+            coverage: "partial",
+            source: "wan_leaf",
+            reason: "unqualified_scope",
+            totals: Some((u64::MAX, 1)),
+            ..Default::default()
+        };
+        let report = Publication {
+            op: &op,
+            seq: 1,
+            revision: 7,
+            errors: 0,
+            pressure: "normal",
+            ecn: None,
+            at: 2000,
+            sample,
+            snapshot: None,
+            sync: "standalone",
+        };
+        let legacy = json!({"config":{"dl_rate_bps":62500,"ul_rate_bps":0,"game_active":true,"game_reserve_pct":15,"eff_dl_bps":125000,"ecn_enabled":1},
+            "global":{"rx_bytes":u64::MAX,"dl_bps":0},"history":[[0,0,0,0,0]],"ifindex":4,"accepted_request":"a","policy_generation":2,
+            "clients":[],"stats_interval_ms":1000,"nss_offload":{},"mwan":{}});
+        let raw = report.render(&legacy.to_string()).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["schema_version"], 2);
+        assert_eq!(v["ecn_policy"], "unknown");
+        assert_eq!(v["effective_ecn_owner"], "unknown");
+        assert!(v["clear_ecn_effective"].is_null());
+        assert_eq!(v["directions"]["down"]["low_rate_floor_active"], true);
+        assert_eq!(
+            v["directions"]["up"]["media"]["coverage_state"],
+            "unsupported"
+        );
+        assert_eq!(
+            v["global"]["counters_u64"]["rx_bytes"],
+            "18446744073709551615"
+        );
+        assert_eq!(
+            v["directions"]["down"]["counters_u64"]["bytes_total"],
+            "18446744073709551615"
+        );
+        for dir in ["up", "down"] {
+            let d = &v["directions"][dir];
+            for k in [
+                "counter_source",
+                "coverage_state",
+                "valid",
+                "reason",
+                "scope",
+                "counter_id",
+                "ifindex",
+                "path_epoch",
+                "monotonic_ms",
+                "interval_ms",
+                "bytes_total",
+                "bytes_per_s",
+                "actuator",
+                "actuator_verified",
+                "requested_Bps",
+                "applied_Bps",
+                "backend",
+                "guarantee",
+            ] {
+                assert!(d.get(k).is_some(), "{k}");
+            }
+            assert!(d["bytes_per_s"].is_null());
+        }
+        assert!(v["global"]["dl_bps"].is_null());
+        assert_eq!(v["history"], json!([]));
+        println!("B U64_MAX preserved, invalid rate=null, empty history, v2 floor and unsupported upload media visible");
+    }
+}

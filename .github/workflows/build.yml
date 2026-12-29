@@ -46,11 +46,30 @@ jobs:
             qos-ebpf
           shared-key: campus-qos-${{ env.EBPF_TOOLCHAIN }}
 
+      - name: Build pinned host ucode for the actual rpcd tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y busybox cmake libjson-c-dev
+          git clone --no-checkout https://github.com/jow-/ucode.git "$RUNNER_TEMP/ucode"
+          git -C "$RUNNER_TEMP/ucode" checkout --detach c26214c683b6b1ff3d2b1ec1a37a4796b456d7db
+          cmake -S "$RUNNER_TEMP/ucode" -B "$RUNNER_TEMP/ucode-build" \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/ucode-install" \
+            -DCMAKE_INSTALL_RPATH="$RUNNER_TEMP/ucode-install/lib"
+          cmake --build "$RUNNER_TEMP/ucode-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/ucode-build"
+          echo "$RUNNER_TEMP/ucode-install/bin" >> "$GITHUB_PATH"
+
       - name: Check workspace and OpenWrt files
         run: |
           cargo +stable fmt --all -- --check
           cargo +stable clippy --workspace --all-targets --locked -- -D warnings
           dash -n openwrt/campus-qos/files/campusqos.init
+          busybox ash -n openwrt/campus-qos/files/campusqos.init
+          if grep -rI -l $'\r' openwrt tests; then exit 1; fi
+          node tests/luci.cjs
+          cargo +stable build --locked -p qos-core
+          busybox ash tests/init.sh target/debug/qos-core
           while IFS= read -r -d '' file; do
             python3 -m json.tool "$file" >/dev/null
           done < <(find openwrt/luci-app-campus-qos -name '*.json' -print0)
@@ -73,10 +92,14 @@ jobs:
       - name: Compile qos-ebpf bytecode
         run: |
           set -euo pipefail
-          # xtask replaces the packaged ELF. Preserve the tracked object first.
+          # xtask writes into its checkout. Build only in an isolated copy.
+          echo '42a2986b69009c14a1dbc8c4167f289e695b2db61e2542b1deb3470245593aeb  openwrt/campus-qos/files/qos-ebpf' | sha256sum -c -
           committed="$RUNNER_TEMP/qos-ebpf.committed"
           built=qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
           cp openwrt/campus-qos/files/qos-ebpf "$committed"
+          mkdir "$RUNNER_TEMP/ebpf-check"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/ebpf-check"
+          cd "$RUNNER_TEMP/ebpf-check"
           cargo +stable run --locked -p xtask -- build-ebpf --release
           cmp "$built" openwrt/campus-qos/files/qos-ebpf
           sha256sum "$committed" "$built"
@@ -120,15 +143,13 @@ jobs:
               sys.exit(f"eBPF map contract mismatch: {tracked} != {built}")
           print(f"Both TC classifiers and {len(built)} map contracts match")
           PY
-          if ! cmp -s "$committed" "$built"; then
-            echo "::warning::Bytecode differs despite matching map contracts. Review the tracked ELF before packaging."
-          fi
+          cmp "$committed" "$built"
 
       - name: Upload qos-ebpf artifact
         uses: actions/upload-artifact@v4
         with:
           name: qos-ebpf
-          path: qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
+          path: openwrt/campus-qos/files/qos-ebpf
           if-no-files-found: error
           retention-days: 14
 
@@ -184,12 +205,15 @@ jobs:
           cp "target/${{ matrix.target }}/release/qos-core" "${PKG_DIR}/qos-core"
           cp "dist-ebpf/qos-ebpf" "${PKG_DIR}/qos-ebpf"
           cp -r openwrt/* "$PKG_DIR/openwrt/"
-          cp dist-ebpf/qos-ebpf "$PKG_DIR/openwrt/campus-qos/files/qos-ebpf"
+          cmp dist-ebpf/qos-ebpf "$PKG_DIR/openwrt/campus-qos/files/qos-ebpf"
           # Keep package sources separate from the prebuilt qos-core executable.
           mkdir "$PKG_DIR/src"
           cp -r Cargo.toml Cargo.lock qos-core qos-common xtask "$PKG_DIR/src/"
           tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
-          ls -lh "${PKG_DIR}.tar.gz"
+          for path in qos-ebpf openwrt/campus-qos/files/qos-ebpf; do
+            tar -xOzf "$PKG_DIR.tar.gz" "$PKG_DIR/$path" | cmp - openwrt/campus-qos/files/qos-ebpf
+          done
+          ls -lh "$PKG_DIR.tar.gz"
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4

@@ -1,9 +1,9 @@
-//! Qualcomm NSS hardware QoS (`qca-nss-qdisc`) egress shaper + gaming fast-lane backend.
+//! Hardware upload shaping and priority lanes for NSS/ECM and PPE.
 //!
 //! When Qualcomm NSS/ECM (`ecm.ko`) is actively accelerating forwarded flows, packets bypass
 //! Linux's `br-lan` eBPF TCX hook after the initial handshake. This backend bridges the gap:
-//! - Automatically detects live `/sys/module/ecm` + `/sys/module/qca_nss_qdisc` (pure no-op on
-//!   x86, MediaTek, Rockchip, or when CampusGuard strict mode stops ECM).
+//! - Prefer ECM when loaded. With selective hardware flowtables, QCA PPE gets
+//!   a TBF with optional RED and both QCA and MTK get per-flow priority lanes.
 //! - Discovers active WAN devices (from `mwan_stats.json` or `/proc/net/route`) and walks
 //!   sysfs `lower_*` links to detect DSA `tag_8021q` conduits (e.g. `eth0` on IPQ5018) vs
 //!   direct EDMA physical WAN ports (e.g. IPQ807x/IPQ60xx).
@@ -15,63 +15,50 @@
 //!   fast lane), which ECM copies into NSS `flow_qos_tag` (low nibble `0` for `ath11k` TID safety).
 //! - Respects external SQM (yields cleanly if a foreign `nss*` qdisc already exists on `phys_dev`).
 
+mod backend;
 mod marks;
+mod ppe;
+use backend::HwOffloadBackend;
 mod tc;
 mod wan;
+#[derive(Clone, Debug)]
+pub struct Leaf {
+    pub index: u32,
+    pub rx: u64,
+    pub tx: u64,
+}
 
 use crate::mwan_snapshot::MwanSnapshot;
 use marks::{
-    apply_nft_ruleset, drop_hw_nft_table, drop_nft_table, extract_fastlane_selectors,
-    render_hw_prio_ruleset, render_nft_ruleset, AppliedMarks, HwPriorityMarks,
+    apply_nft_ruleset, drop_nft_table, extract_fastlane_selectors, render_nft_ruleset, AppliedMarks,
 };
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 use tc::{
-    apply_and_verify_ppe_tc, apply_and_verify_tc_plan, build_tc_plan, calc_nss_params,
-    calc_ppe_params, remove_ppe_tree, remove_tree, root_available, tc_show_qdisc,
+    apply_and_verify_tc_plan, build_tc_plan, calc_nss_params, remove_tree, root_available,
+    tc_show_qdisc,
 };
-use wan::{
-    discover_wan_devs, expand_wan_dev_hierarchy, resolve_ppe_shaping_port, resolve_shaping_point,
-};
+use wan::{discover_wan_devs, expand_wan_dev_hierarchy, resolve_shaping_point};
 
 use crate::policy::LoadedPolicy;
 
 const SYNC_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
-const HW_SHAPER_MARKER: &str = "/tmp/campus-qos/hw_shaper_active";
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HwOffloadBackend {
-    #[default]
-    None,
-    NssEcm,
-    QcaPpe,
-    MtkPpe,
-}
-
-impl HwOffloadBackend {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::NssEcm => "nss_ecm",
-            Self::QcaPpe => "qca_ppe",
-            Self::MtkPpe => "mtk_ppe",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NssQdiscSnapshot {
     pub backend: HwOffloadBackend,
+    pub hw_prio_active: bool,
+    pub hw_flowtable_active: bool,
     pub ecm_active: bool,
     pub qdisc_capable: bool,
     pub qdisc_active: bool,
-    pub hw_prio_active: bool,
     pub shaper_dev: String,
     pub lanes: bool,
     pub ul_kbit: u64,
     pub fastlane: bool,
+    pub reason: &'static str,
+    pub verified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,22 +80,21 @@ pub enum SyncReason {
 #[derive(Default)]
 struct SyncSchedule {
     last_check: Option<Duration>,
-    failure: Option<(String, Duration)>,
+    failure: std::collections::BTreeMap<String, Duration>,
+    last_commit: Option<Duration>,
 }
 
 impl SyncSchedule {
     fn due(&mut self, now: Duration, reason: SyncReason) -> bool {
-        if reason == SyncReason::PolicyChanged {
-            self.failure = None;
-        }
         let periodic = self
             .last_check
             .is_none_or(|last| now.saturating_sub(last) >= SYNC_POLL_INTERVAL);
-        let retry = self
-            .failure
-            .as_ref()
-            .is_some_and(|(_, until)| now >= *until);
-        if periodic || retry || (reason != SyncReason::Periodic && self.failure.is_none()) {
+        let retry = self.failure.values().any(|until| now >= *until);
+        if periodic
+            || retry
+            || reason == SyncReason::PolicyChanged
+            || (reason == SyncReason::UploadChanged && self.failure.is_empty())
+        {
             self.last_check = Some(now);
             return true;
         }
@@ -116,103 +102,106 @@ impl SyncSchedule {
     }
 
     fn ready(&mut self, now: Duration, dev: &str) -> bool {
-        if self
-            .failure
-            .as_ref()
-            .is_some_and(|(old, until)| old == dev && now < *until)
+        self.failure.retain(|_, until| now < *until);
+        !self.failure.contains_key(dev)
+    }
+    fn failed(&mut self, now: Duration, dev: String) {
+        if self.failure.len() < 24 || self.failure.contains_key(&dev) {
+            self.failure.insert(dev, now + FAILURE_BACKOFF);
+        }
+    }
+    fn reserve_commit(&mut self, now: Duration, old: u64, new: u64) -> bool {
+        if new > old
+            && self
+                .last_commit
+                .is_some_and(|t| now.saturating_sub(t) < SYNC_POLL_INTERVAL)
         {
             return false;
         }
-        self.failure = None;
+        self.last_commit = Some(now);
         true
-    }
-
-    fn failed(&mut self, now: Duration, dev: String) {
-        self.failure = Some((dev, now + FAILURE_BACKOFF));
     }
 }
 
 pub struct NssQdiscManager {
     schedule: SyncSchedule,
-    backend: HwOffloadBackend,
-    hw_flowtable_active: bool,
     applied_tree: Option<AppliedTree>,
-    applied_ppe_tree: Option<AppliedTree>,
     applied_marks: Option<AppliedMarks>,
-    applied_hw_marks: Option<HwPriorityMarks>,
     yielded_external_dev: Option<String>,
     wan_leaf_devs: Vec<String>,
-    ecm_active: bool,
+    backend: HwOffloadBackend,
+    hw_flowtable_active: bool,
+    ppe: ppe::Ppe,
     qdisc_capable: bool,
+    reason: &'static str,
+    verified: bool,
 }
 
 impl NssQdiscManager {
     pub fn new() -> Self {
         Self {
             schedule: SyncSchedule::default(),
-            backend: HwOffloadBackend::None,
-            hw_flowtable_active: false,
             applied_tree: None,
-            applied_ppe_tree: None,
             applied_marks: None,
-            applied_hw_marks: None,
             yielded_external_dev: None,
             wan_leaf_devs: Vec::new(),
-            ecm_active: false,
+            backend: HwOffloadBackend::None,
+            hw_flowtable_active: false,
+            ppe: ppe::Ppe::default(),
             qdisc_capable: false,
+            reason: "ok",
+            verified: false,
         }
     }
 
     pub fn snapshot(&self) -> NssQdiscSnapshot {
         let mut snapshot = NssQdiscSnapshot {
             backend: self.backend,
-            ecm_active: self.ecm_active,
+            hw_flowtable_active: self.hw_flowtable_active,
+            ecm_active: self.backend == HwOffloadBackend::NssEcm,
             qdisc_capable: self.qdisc_capable,
-            hw_prio_active: self.applied_hw_marks.is_some(),
+            reason: self.reason,
+            verified: self.verified,
             ..Default::default()
         };
-        if let Some(tree) = self
-            .applied_tree
-            .as_ref()
-            .or(self.applied_ppe_tree.as_ref())
-        {
+        if let Some(tree) = &self.applied_tree {
             snapshot.qdisc_active = true;
             snapshot.shaper_dev.clone_from(&tree.phys_dev);
             snapshot.lanes = tree.lanes;
             snapshot.ul_kbit = tree.ul_kbit;
             snapshot.fastlane = tree.game_prio;
+        } else {
+            self.ppe.describe(&mut snapshot);
         }
         snapshot
     }
 
-    /// Reads aggregate `(dev_sig, rx_bytes, tx_bytes, rx_pkts, tx_pkts)` across the active leaf
-    /// WAN devices (e.g. `mdw1`, `mdm2`) from kernel sysfs counters, which include NSS/ECM or
-    /// PPE hardware-accelerated bytes pushed back via `pcpu_stats`.
-    pub fn read_wan_traffic_totals(&self) -> Option<(u64, u64, u64, u64, u64)> {
-        if !(self.ecm_active || self.hw_flowtable_active) || self.wan_leaf_devs.is_empty() {
+    pub fn leaves(&self) -> Option<Vec<Leaf>> {
+        if self.wan_leaf_devs.is_empty() {
             return None;
         }
-        let mut dev_sig: u64 = 0xcbf29ce484222325;
-        let mut rx_b = 0u64;
-        let mut tx_b = 0u64;
-        let mut rx_p = 0u64;
-        let mut tx_p = 0u64;
+        let mut leaves = Vec::new();
         for dev in &self.wan_leaf_devs {
-            for b in dev.as_bytes() {
-                dev_sig ^= *b as u64;
-                dev_sig = dev_sig.wrapping_mul(0x100000001b3);
+            let base = format!("/sys/class/net/{dev}");
+            let index = u32::try_from(read_sysfs_u64(&format!("{base}/ifindex"))?).ok()?;
+            if leaves.iter().any(|v: &Leaf| v.index == index) {
+                continue;
             }
-            dev_sig ^= 0xff;
-            dev_sig = dev_sig.wrapping_mul(0x100000001b3);
-
-            let base = format!("/sys/class/net/{dev}/statistics");
-            // A partial read would make the next sample include lifetime counters.
-            rx_b = rx_b.saturating_add(read_sysfs_u64(&format!("{base}/rx_bytes"))?);
-            tx_b = tx_b.saturating_add(read_sysfs_u64(&format!("{base}/tx_bytes"))?);
-            rx_p = rx_p.saturating_add(read_sysfs_u64(&format!("{base}/rx_packets"))?);
-            tx_p = tx_p.saturating_add(read_sysfs_u64(&format!("{base}/tx_packets"))?);
+            if self
+                .wan_leaf_devs
+                .iter()
+                .any(|peer| peer != dev && Path::new(&format!("{base}/lower_{peer}")).exists())
+            {
+                return None;
+            }
+            let rx = read_sysfs_u64(&format!("{base}/statistics/rx_bytes"))?;
+            let tx = read_sysfs_u64(&format!("{base}/statistics/tx_bytes"))?;
+            if read_sysfs_u64(&format!("{base}/ifindex"))? != u64::from(index) {
+                return None;
+            }
+            leaves.push(Leaf { index, rx, tx });
         }
-        Some((dev_sig, rx_b, tx_b, rx_p, tx_p))
+        Some(leaves)
     }
 
     /// Poll every five seconds or immediately after a policy change.
@@ -223,194 +212,94 @@ impl NssQdiscManager {
         now: Duration,
         mwan: Option<&MwanSnapshot>,
     ) {
-        if !self.schedule.due(now, reason) {
+        let managed = policy.mwan_sync.enabled;
+        let known = mwan.filter(|m| managed && matches!(m.reason, "ok" | "all_down"));
+        let hw_ft = backend::is_hw_flowtable_active();
+        let ecm = is_ecm_loaded();
+        self.wan_leaf_devs = if !ecm && !hw_ft {
+            Vec::new()
+        } else if managed {
+            known.map(|s| s.healthy_devices.clone()).unwrap_or_default()
+        } else {
+            discover_wan_devs(None)
+        };
+        if !self.schedule.due(now, reason)
+            && self.reason != "coalescing"
+            && self.hw_flowtable_active == hw_ft
+            && (self.backend == HwOffloadBackend::NssEcm) == ecm
+        {
             return;
         }
-        let backend = detect_hw_backend();
-        let hw_ft = is_hw_flowtable_active();
-        let ecm_active = backend == HwOffloadBackend::NssEcm;
-        self.backend = backend;
+        self.reason = "ok";
+        self.verified = false;
         self.hw_flowtable_active = hw_ft;
-        self.ecm_active = ecm_active;
-
-        let wan_devs = if ecm_active || hw_ft {
-            discover_wan_devs(mwan)
-        } else {
-            Vec::new()
+        let next = backend::detect_hw_backend();
+        if next != self.backend {
+            self.teardown();
+            if self.reason != "ok" {
+                return;
+            }
+            self.backend = next;
+        }
+        self.qdisc_capable = match next {
+            HwOffloadBackend::NssEcm => is_nss_qdisc_loaded(),
+            HwOffloadBackend::QcaPpe => true,
+            _ => false,
         };
-        self.wan_leaf_devs = if wan_devs.is_empty() {
-            Vec::new()
-        } else {
-            mwan.map_or_else(|| wan_devs.clone(), |s| s.healthy_devices.clone())
+        let enabled = policy.nss_qdisc_enabled && policy.global.enabled != 0;
+        let active = match next {
+            HwOffloadBackend::NssEcm => self.qdisc_capable && policy.global.ul_rate_bps > 0,
+            HwOffloadBackend::QcaPpe | HwOffloadBackend::MtkPpe => hw_ft,
+            HwOffloadBackend::None => false,
         };
-
-        match backend {
-            HwOffloadBackend::NssEcm => {
-                self.teardown_ppe_and_hw_marks();
-                self.qdisc_capable = is_nss_qdisc_loaded();
+        if !enabled || !active {
+            self.teardown();
+            return;
+        }
+        if managed && known.is_none() {
+            self.reason = "topology_unknown";
+        } else {
+            let wan_devs = discover_wan_devs(known);
+            if next == HwOffloadBackend::NssEcm {
                 self.sync_nss_ecm(policy, now, &wan_devs);
-                if let Some(t) = &self.applied_tree {
-                    write_hw_shaper_marker("nss_ecm", &t.phys_dev, t.ul_kbit);
-                } else {
-                    clear_hw_shaper_marker();
-                }
-            }
-            HwOffloadBackend::QcaPpe => {
-                self.teardown_nss_ecm();
-                self.qdisc_capable = true;
-                self.sync_qca_ppe(policy, now, &wan_devs, hw_ft);
-            }
-            HwOffloadBackend::MtkPpe => {
-                self.teardown_nss_ecm();
-                self.teardown_ppe_tree();
-                clear_hw_shaper_marker();
-                self.qdisc_capable = false;
-                self.sync_hw_priority_marks(policy, &wan_devs, hw_ft);
-            }
-            HwOffloadBackend::None => {
-                self.qdisc_capable = false;
-                self.teardown();
-            }
-        }
-    }
-
-    fn sync_qca_ppe(
-        &mut self,
-        policy: &LoadedPolicy,
-        now: Duration,
-        wan_devs: &[String],
-        hw_ft: bool,
-    ) {
-        let want_base = policy.nss_qdisc_enabled && policy.global.enabled != 0 && hw_ft;
-        if !want_base {
-            self.teardown_ppe_and_hw_marks();
-            return;
-        }
-
-        let ul_bps = policy.global.ul_rate_bps;
-        if ul_bps > 0 {
-            if let Some(phys_dev) = resolve_ppe_shaping_port(wan_devs) {
-                if self.schedule.ready(now, &phys_dev) {
-                    if self
-                        .applied_ppe_tree
-                        .as_ref()
-                        .is_some_and(|tree| tree.phys_dev != phys_dev)
-                    {
-                        self.teardown_ppe_tree();
-                    }
-                    if self.applied_ppe_tree.is_none()
-                        && !tc_show_qdisc(&phys_dev).is_some_and(|q| root_available(&q))
-                    {
-                        if self.yielded_external_dev.as_deref() != Some(phys_dev.as_str()) {
-                            eprintln!(
-                                "[qos-core] ppe-qdisc: external root qdisc on {phys_dev}; yielding"
-                            );
-                            self.yielded_external_dev = Some(phys_dev);
-                        }
-                        clear_hw_shaper_marker();
-                    } else {
-                        self.yielded_external_dev = None;
-                        let ul_kbit = bps_to_kbit(ul_bps);
-                        let game_prio = policy.global.game_prio_enabled != 0;
-                        let burst_ms = (policy.global.burst_horizon_ns / 1_000_000).clamp(5, 200);
-                        let want_tree = AppliedTree {
-                            phys_dev: phys_dev.clone(),
-                            lanes: false,
-                            ul_kbit,
-                            game_prio,
-                            burst_ms,
-                        };
-                        if self.applied_ppe_tree.as_ref() != Some(&want_tree) {
-                            if let Some(prev) = self.applied_ppe_tree.take() {
-                                remove_ppe_tree(&prev.phys_dev);
-                            }
-                            let base_mtu = read_iface_mtu(
-                                wan_devs.first().map(|s| s.as_str()).unwrap_or(&phys_dev),
-                            );
-                            let params = calc_ppe_params(ul_kbit, base_mtu, burst_ms);
-                            if apply_and_verify_ppe_tc(&phys_dev, &params) {
-                                eprintln!(
-                                    "[qos-core] ppe-qdisc: installed tbf+red on {phys_dev} (ul={ul_kbit}kbit, burst={}B, limit={}B)",
-                                    params.burst, params.limit
-                                );
-                                write_hw_shaper_marker("qca_ppe", &phys_dev, ul_kbit);
-                                self.applied_ppe_tree = Some(want_tree);
-                            } else {
-                                eprintln!(
-                                    "[qos-core] ppe-qdisc: failed to install tbf on {phys_dev} (retrying in {}s)",
-                                    FAILURE_BACKOFF.as_secs()
-                                );
-                                clear_hw_shaper_marker();
-                                self.schedule.failed(now, phys_dev);
-                            }
-                        }
-                    }
-                }
             } else {
-                self.teardown_ppe_tree();
-                clear_hw_shaper_marker();
+                match self
+                    .ppe
+                    .sync(policy, next, &wan_devs, now, &mut self.schedule)
+                {
+                    Ok(shaped) => self.verified = shaped,
+                    Err(reason) => self.reason = reason,
+                }
             }
-        } else {
-            self.teardown_ppe_tree();
-            clear_hw_shaper_marker();
         }
-
-        self.sync_hw_priority_marks(policy, wan_devs, hw_ft);
-    }
-
-    fn sync_hw_priority_marks(&mut self, policy: &LoadedPolicy, wan_devs: &[String], hw_ft: bool) {
-        let want =
-            policy.nss_qdisc_enabled && policy.global.enabled != 0 && hw_ft && !wan_devs.is_empty();
-        if !want {
-            if self.applied_hw_marks.take().is_some() {
-                drop_hw_nft_table();
-            }
-            return;
-        }
-        let (vip_ips, custom_udp_ports, custom_tcp_ports) =
-            extract_fastlane_selectors(&policy.clients, &policy.custom_ports);
-        let want_marks = HwPriorityMarks {
-            wan_devs: expand_wan_dev_hierarchy(wan_devs),
-            game_prio: policy.global.game_prio_enabled != 0,
-            live_media: true,
-            vip_ips,
-            custom_udp_ports,
-            custom_tcp_ports,
-        };
-        if self.applied_hw_marks.as_ref() == Some(&want_marks) {
-            return;
-        }
-        if apply_nft_ruleset(&render_hw_prio_ruleset(&want_marks)) {
-            self.applied_hw_marks = Some(want_marks);
-        } else {
-            eprintln!("[qos-core] hw-prio: failed to apply table inet campusqos_hw");
+        if let Err(e) = backend::publish_marker(&self.snapshot()) {
+            eprintln!("[qos-core] hw shaper marker: {e}");
+            self.reason = "marker_uncertain";
+            self.verified = false;
         }
     }
 
     fn sync_nss_ecm(&mut self, policy: &LoadedPolicy, now: Duration, wan_devs: &[String]) {
         let ul_bps = policy.global.ul_rate_bps;
-        let want_active = policy.nss_qdisc_enabled
-            && policy.global.enabled != 0
-            && self.qdisc_capable
-            && ul_bps > 0;
-
-        if !want_active {
-            if self.applied_tree.is_some() || self.applied_marks.is_some() {
-                self.teardown_nss_ecm();
+        let Some(ul_kbit) = bps_to_kbit(ul_bps) else {
+            self.reason = "unsupported_rate";
+            if self.applied_tree.is_some() {
+                self.teardown();
             }
             return;
-        }
-
+        };
         let Some((phys_dev, lanes)) = resolve_shaping_point(wan_devs) else {
+            self.reason = "unsupported_topology";
             // Multiple independent non-DSA physical WANs without a shared conduit:
             // leave unshaped rather than shaping only one port asymmetrically.
             if self.applied_tree.is_some() || self.applied_marks.is_some() {
-                self.teardown_nss_ecm();
+                self.teardown();
             }
             return;
         };
 
         if !self.schedule.ready(now, &phys_dev) {
+            self.reason = "backoff";
             return;
         }
 
@@ -421,10 +310,14 @@ impl NssQdiscManager {
             .is_some_and(|tree| tree.phys_dev != phys_dev)
         {
             self.teardown();
+            if self.applied_tree.is_some() {
+                return;
+            }
         }
         if self.applied_tree.is_none()
             && !tc_show_qdisc(&phys_dev).is_some_and(|q| root_available(&q))
         {
+            self.reason = "foreign_root";
             if self.yielded_external_dev.as_deref() != Some(phys_dev.as_str()) {
                 eprintln!(
                     "[qos-core] nss-qdisc: unavailable or externally managed root qdisc on {phys_dev}; yielding"
@@ -435,7 +328,6 @@ impl NssQdiscManager {
         }
         self.yielded_external_dev = None;
 
-        let ul_kbit = bps_to_kbit(ul_bps);
         let game_prio = policy.global.game_prio_enabled != 0;
         let burst_ms = (policy.global.burst_horizon_ns / 1_000_000).clamp(5, 200);
 
@@ -448,21 +340,22 @@ impl NssQdiscManager {
         };
 
         if self.applied_tree.as_ref() != Some(&want_tree) {
-            // If switching devices or rebuilding an active tree, clear marks & ECM tags first
-            // so no active hardware flow points at a deleted qdisc node.
-            if self.applied_marks.is_some() {
-                drop_nft_table();
-                defunct_ecm_all();
-                self.applied_marks = None;
+            let old = self.applied_tree.as_ref().map_or(0, |tree| tree.ul_kbit);
+            if !self.schedule.reserve_commit(now, old, ul_kbit) {
+                self.reason = "coalescing";
+                return;
             }
-            if let Some(prev) = self.applied_tree.take() {
-                if !remove_tree(&prev) {
+            if self.applied_tree.is_some() {
+                self.teardown();
+                if self.applied_tree.is_some() {
+                    self.schedule.failed(now, phys_dev);
                     return;
                 }
             }
 
             let base_mtu =
-                read_iface_mtu(wan_devs.first().map(|s| s.as_str()).unwrap_or(&phys_dev));
+                read_iface_mtu(wan_devs.first().map(|s| s.as_str()).unwrap_or(&phys_dev))
+                    .unwrap_or(1500);
             let params = calc_nss_params(ul_kbit, base_mtu, burst_ms);
             let plan = build_tc_plan(&want_tree, &params);
 
@@ -471,6 +364,7 @@ impl NssQdiscManager {
                     "[qos-core] nss-qdisc: failed to install verified NSS qdisc tree on {phys_dev} (retrying in {}s)",
                     FAILURE_BACKOFF.as_secs()
                 );
+                self.reason = "install_uncertain";
                 self.applied_tree = None;
                 self.applied_marks = None;
                 self.schedule.failed(now, phys_dev);
@@ -481,9 +375,15 @@ impl NssQdiscManager {
                 "[qos-core] nss-qdisc: installed hardware shaper on {phys_dev} (lanes={lanes}, ul={ul_kbit}kbit, burst={}B, limit={}p, fastlane={game_prio})",
                 params.burst, params.limit
             );
-            self.applied_tree = Some(want_tree);
+            self.applied_tree = Some(want_tree.clone());
         }
 
+        if !tc::verify_tree(&want_tree) {
+            self.reason = "qdisc_uncertain";
+            self.schedule.failed(now, phys_dev);
+            return;
+        }
+        self.verified = true;
         if !lanes && !game_prio {
             return;
         }
@@ -499,58 +399,54 @@ impl NssQdiscManager {
         };
 
         if self.applied_marks.as_ref() == Some(&want_marks) {
+            // A local qdisc readback cannot confirm retirement of old ECM tags.
+            self.reason = "tags_uncertain";
+            self.verified = false;
             return;
         }
         if apply_nft_ruleset(&render_nft_ruleset(&want_marks)) {
-            // Existing flows must also pick up changes to VIPs and custom ports.
-            defunct_ecm_all();
+            // Existing ECM tags can only be retired by the admission owner.
+            self.reason = "tags_uncertain";
+            self.verified = false;
             self.applied_marks = Some(want_marks);
         } else {
             eprintln!("[qos-core] nss-qdisc: failed to apply nft lane marks, rolling back shaper on {phys_dev}");
+            self.reason = "marks_failed";
+            self.verified = false;
             self.teardown();
             self.schedule.failed(now, phys_dev);
         }
     }
 
-    fn teardown_nss_ecm(&mut self) {
+    pub fn teardown(&mut self) {
+        self.verified = false;
+        if let Err(e) = backend::clear_marker() {
+            eprintln!("[qos-core] clear hw shaper marker: {e}");
+            self.reason = "marker_uncertain";
+        }
+        if let Err(reason) = self.ppe.teardown() {
+            self.reason = reason;
+            return;
+        }
         if self.applied_marks.is_some() {
-            drop_nft_table();
+            if !drop_nft_table() {
+                self.reason = "marks_uncertain";
+                return;
+            }
             self.applied_marks = None;
         }
-        if let Some(prev) = self.applied_tree.take() {
-            defunct_ecm_all();
-            if remove_tree(&prev) {
-                eprintln!(
-                    "[qos-core] nss-qdisc: removed hardware shaper on {}",
-                    prev.phys_dev
-                );
+        if let Some(prev) = &self.applied_tree {
+            // Without scoped retirement evidence do not recycle live tags.
+            if is_ecm_loaded() && (prev.lanes || prev.game_prio) {
+                self.reason = "tags_uncertain";
+                return;
             }
-        }
-    }
-
-    fn teardown_ppe_tree(&mut self) {
-        if let Some(prev) = self.applied_ppe_tree.take() {
-            if remove_ppe_tree(&prev.phys_dev) {
-                eprintln!(
-                    "[qos-core] ppe-qdisc: removed hardware shaper on {}",
-                    prev.phys_dev
-                );
+            if !remove_tree(prev) {
+                self.reason = "cleanup_uncertain";
+                return;
             }
+            self.applied_tree = None;
         }
-    }
-
-    fn teardown_ppe_and_hw_marks(&mut self) {
-        if self.applied_hw_marks.take().is_some() {
-            drop_hw_nft_table();
-        }
-        self.teardown_ppe_tree();
-        clear_hw_shaper_marker();
-    }
-
-    /// Safe teardown order: drop nft lane marks -> evict ECM qos_tag flows -> delete root qdisc.
-    pub fn teardown(&mut self) {
-        self.teardown_nss_ecm();
-        self.teardown_ppe_and_hw_marks();
     }
 }
 
@@ -560,74 +456,23 @@ impl Drop for NssQdiscManager {
     }
 }
 
-fn detect_hw_backend() -> HwOffloadBackend {
-    if Path::new("/sys/module/ecm").exists() {
-        return HwOffloadBackend::NssEcm;
-    }
-    if let Ok(entries) = fs::read_dir("/sys/kernel/debug") {
-        let mut has_mtk = false;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            let p = entry.path();
-            if p.join("l3_interface").exists()
-                && p.join("queues").exists()
-                && p.join("drop_code").exists()
-            {
-                return HwOffloadBackend::QcaPpe;
-            }
-            if name_s.starts_with("ppe") && p.join("entries").exists() {
-                has_mtk = true;
-            }
-        }
-        if has_mtk {
-            return HwOffloadBackend::MtkPpe;
-        }
-    }
-    HwOffloadBackend::None
-}
-
-fn is_hw_flowtable_active() -> bool {
-    fs::read_to_string("/tmp/campusguard/effective_offload")
-        .is_ok_and(|s| s.trim() == "selective_hw")
-}
-
-fn write_hw_shaper_marker(backend: &str, dev: &str, ul_kbit: u64) {
-    let content = format!("{backend}:{dev}:{ul_kbit}\n");
-    if fs::read_to_string(HW_SHAPER_MARKER).ok().as_deref() == Some(content.as_str()) {
-        return;
-    }
-    let _ = fs::create_dir_all("/tmp/campus-qos");
-    let _ = fs::write(HW_SHAPER_MARKER, content);
-}
-
-fn clear_hw_shaper_marker() {
-    let _ = fs::remove_file(HW_SHAPER_MARKER);
+fn is_ecm_loaded() -> bool {
+    Path::new("/sys/module/ecm").exists()
 }
 
 fn is_nss_qdisc_loaded() -> bool {
     Path::new("/sys/module/qca_nss_qdisc").exists()
 }
 
-fn defunct_ecm_all() {
-    let p = Path::new("/sys/kernel/debug/ecm/ecm_db/defunct_all");
-    if p.exists() {
-        if let Err(e) = fs::write(p, b"1\n") {
-            eprintln!("[qos-core] ECM flow invalidation failed: {e}");
-        }
-    }
+fn bps_to_kbit(bps: u64) -> Option<u64> {
+    (bps >= 125_000).then_some(bps / 125)
 }
 
-fn bps_to_kbit(bps: u64) -> u64 {
-    bps.saturating_mul(8).saturating_div(1000).max(1000)
-}
-
-fn read_iface_mtu(dev: &str) -> u32 {
+fn read_iface_mtu(dev: &str) -> Option<u32> {
     fs::read_to_string(format!("/sys/class/net/{dev}/mtu"))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&m| (576..=9000).contains(&m))
-        .unwrap_or(1500)
 }
 
 fn read_sysfs_u64(path: &str) -> Option<u64> {
@@ -660,7 +505,7 @@ mod tests {
         };
         let (forced, _) = replay(SyncReason::PolicyChanged);
         let (rates, walks) = replay(SyncReason::UploadChanged);
-        assert_eq!(forced.len(), 61);
+        assert_eq!(forced, [1000, 1060]);
         assert_eq!(rates, [1000, 1060]);
         assert_eq!(walks, replay(SyncReason::Periodic).1);
         println!("Q02 t=0..59 failed installs {} -> {}, newest rate {} at t=60, {walks} periodic discoveries through t=60",forced.len()-1,rates.len()-1,rates[1]);
@@ -669,6 +514,38 @@ mod tests {
         assert!(cooldown.ready(Duration::from_secs(1), "wan2"));
         cooldown.failed(Duration::ZERO, "wan2".into());
         assert!(cooldown.due(Duration::from_secs(2), SyncReason::PolicyChanged));
-        assert!(cooldown.ready(Duration::from_secs(2), "wan2"));
+        assert!(!cooldown.ready(Duration::from_secs(2), "wan2"));
+        assert!(!cooldown.ready(Duration::from_secs(2), "wan"));
+    }
+
+    #[test]
+    fn p1_minimum_churn_and_cleanup() {
+        assert_eq!(bps_to_kbit(62500), None);
+        assert_eq!(bps_to_kbit(124999), None);
+        assert_eq!(bps_to_kbit(125000), Some(1000));
+        let mut schedule = SyncSchedule::default();
+        let mut commits = 0;
+        for t in 0..60 {
+            let now = Duration::from_secs(t);
+            if schedule.reserve_commit(now, 1000, 1001 + t) {
+                commits += 1;
+            }
+        }
+        assert_eq!(commits, 12);
+        assert!(schedule.reserve_commit(Duration::from_secs(56), 1001, 999));
+        let mut manager = NssQdiscManager::new();
+        manager.applied_tree = Some(AppliedTree {
+            phys_dev: "qos-absent".into(),
+            lanes: false,
+            game_prio: false,
+            ul_kbit: 1200,
+            burst_ms: 30,
+        });
+        manager.teardown();
+        assert!(manager.applied_tree.is_some());
+        assert_eq!(manager.reason, "cleanup_uncertain");
+        println!(
+            "B 500 kbit/s unsupported, {commits} upward commits/60 s, failed cleanup retains tree"
+        );
     }
 }

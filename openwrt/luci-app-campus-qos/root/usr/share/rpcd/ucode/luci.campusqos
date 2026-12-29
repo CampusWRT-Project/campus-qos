@@ -3,20 +3,120 @@
 
 'use strict';
 
-import { readfile, popen, access, stat } from 'fs';
+import { readfile, popen, access, stat, open } from 'fs';
 import { cursor } from 'uci';
 import { addrinfo, SOCK_STREAM } from 'socket';
 
+function valid_ip(ip) {
+	if (type(ip) != 'string') return false;
+	const parts = split(ip, '.');
+	if (length(parts) != 4) return false;
+	for (let octet in parts) {
+		const m = match(octet, /^(0|[1-9][0-9]{0,2})$/);
+		if (!m || m[0] !== octet || +octet > 255) return false;
+	}
+	return true;
+}
+
 function read_lease_map() {
+	const raw = readfile('/tmp/dhcp.leases', 65537);
+	if (raw == null || length(raw) > 65536) return null;
 	const m = {};
-	const raw = readfile('/tmp/dhcp.leases');
-	if (!raw) return m;
 	for (let line in split(raw, '\n')) {
 		const p = split(trim(line), /\s+/);
-		if (length(p) >= 4 && p[2] && p[3] && p[3] != '*')
-			m[p[2]] = p[3];
+		if (length(p) < 4 || !valid_ip(p[2]) || !match(p[0], /^[0-9]+$/) ||
+		    !match(p[1], /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/) || (+p[0] && +p[0] <= time())) continue;
+		const ip = p[2];
+		const epoch = lc(p[1]) + '-' + p[0];
+		if (exists(m, ip) && m[ip]?.epoch !== epoch) m[ip] = null;
+		else m[ip] = { epoch, host: p[3] == '*' ? '' : substr(p[3], 0, 64) };
 	}
 	return m;
+}
+
+function lease_matches(ip, expected) {
+	const leases = read_lease_map();
+	if (!expected) return !leases || !exists(leases, ip);
+	return leases?.[ip]?.epoch === expected;
+}
+
+function exact_rate(value) {
+	const s = '' + value;
+	const m = match(s, /^[0-9]+(\.[0-9]+)?$/);
+	if (!m || m[0] !== s || +s > 10000) return false;
+	const fraction = replace(split(s, '.')[1] ?? '', /0+$/, '');
+	return length(fraction) <= 6 && +(substr(fraction + '000000', 0, 6)) % 8 == 0;
+}
+
+function read_record(path, cap) {
+	const raw = readfile(path, cap + 1);
+	if (raw == null || length(raw) > cap) return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function boot_ms() {
+	const parts = match(readfile('/proc/uptime', 80) ?? '', /^([0-9]+)\.([0-9]{2}) /);
+	return parts ? +parts[1] * 1000 + +parts[2] * 10 : null;
+}
+
+function fresh(data, producer, ttl) {
+	const now = boot_ms();
+	if (now == null || data?.schema_version !== 2 || data.producer !== producer || data.role !== 'main' ||
+	    data.boot_id !== trim(readfile('/proc/sys/kernel/random/boot_id', 64) ?? '') ||
+	    type(data.instance_id) != 'string' || !match(data.instance_id, /^[a-f0-9]{32}$/) ||
+	    type(data.seq) != 'int' || data.seq <= 0 || data.seq > 4294967295 ||
+	    type(data.instance_start_ms) != 'int' || type(data.monotonic_ms) != 'int' || type(data.published_ms) != 'int' ||
+	    data.instance_start_ms < 0 || data.instance_start_ms > data.monotonic_ms ||
+	    data.monotonic_ms > data.published_ms || data.published_ms > now ||
+	    type(data.valid_for_ms) != 'int' || data.valid_for_ms <= 0) return null;
+	const age = now - data.monotonic_ms;
+	return { age, stale: age >= min(ttl, data.valid_for_ms) };
+}
+
+function select_code(value, allowed) {
+	return type(value) == 'string' && index(allowed, value) >= 0 ? value : 'unknown';
+}
+
+function status_view() {
+	const data = read_record('/tmp/campus-qos/qos_stats.json', 65536);
+	const clock = fresh(data, 'campus-qos', 5000);
+	if (!clock || clock.stale || type(data.clients) != 'array' || length(data.clients) > 64 || type(data.global) != 'object')
+		return { running: false, ts: null, age_ms: clock?.age ?? null, reason: clock?.stale ? 'stale' : 'unknown',
+			coverage_state: clock?.stale ? 'stale' : 'unknown', clients_valid: false,
+			global: { dl_bps: null, ul_bps: null, game_pps: null }, clients: [], history: [] };
+	data.running = true;
+	data.age_ms = clock.age;
+	for (let dir in ['up', 'down']) {
+		const d = data.directions?.[dir];
+		const key = dir == 'up' ? 'ul_bps' : 'dl_bps';
+		if (data.rates_valid !== true || data.validity?.counters !== true || d?.valid !== true || d.coverage_state !== 'complete' ||
+		    type(d.bytes_per_s) != 'int' || d.bytes_per_s < 0) {
+			data.global[key] = null;
+			data.history = [];
+		} else data.global[key] = d.bytes_per_s;
+	}
+	data.guard_clear_ecn = data.ecn_policy == 'explicit_clear' ? true :
+		(data.ecn_policy == 'qos_managed' || data.ecn_policy == 'preserve' ? false : null);
+	return data;
+}
+
+function summary() {
+	const data = status_view();
+	const r = read_record('/tmp/campus-qos/receipt.json', 4096);
+	const current = data.running && r?.schema_version === 1 && r.owner === 'campus-qos' &&
+		r.role === 'main' && r.boot_id === data.boot_id && r.instance_id === data.instance_id;
+	const count = data.observed_clients;
+	const gen = r?.applied_generation;
+	return {
+		schema_version: 2, running: data.running, age_ms: data.age_ms,
+		reason: select_code(data.reason, ['ok','stale','missing_wan','unqualified_scope','unverified_policy','unverified_actuator',
+			'stale_topology','pressure','counter_reset','baseline','missing_counters','v2_rate_floor']),
+		coverage_state: select_code(data.coverage_state, ['warming','partial','complete','stale','unsupported']),
+		pressure: select_code(data.pressure, ['normal','conserve','critical','recovering']),
+		phase: current ? select_code(r.phase, ['applied','verifying','failed','rejected','repair_required']) : 'unknown',
+		applied_generation: current && type(gen) == 'int' && gen >= 0 && gen <= 4294967295 ? gen : null,
+		clients: data.clients_valid === true && type(count) == 'int' && count >= 0 && count <= 512 ? count : null
+	};
 }
 
 function parse_finite_num(raw, min_v, max_v) {
@@ -165,13 +265,13 @@ function speed_verdict(results, eligible, attempted, identity_ok) {
 	const asymmetric = succeeded > 1 && fastest > 2 * slowest;
 	const diagnostic_only = !complete || asymmetric;
 	const mean = succeeded ? sum / succeeded : 0;
-	const per_line = diagnostic_only ? null : max(5, int(mean * 0.92 + 0.5));
+	const per_line = diagnostic_only ? null : (mean < 5 ? int(mean * 92) / 100.0 : int(mean * 0.92 + 0.5));
 	return {
 		ok: true, wans: results, eligible, attempted, succeeded, complete, diagnostic_only, asymmetric,
 		healthy_wans: eligible, ok_wans: succeeded, bytes, connect_ms: connect_ms ?? 0,
 		dl_mbps: +sprintf('%.2f', sum), per_wan_dl_mbps: +sprintf('%.2f', mean),
 		rec_dl_mbps: per_line, rec_per_wan_dl_mbps: per_line,
-		rec_agg_dl_mbps: diagnostic_only ? null : max(5, int(sum * 0.92 + 0.5))
+		rec_agg_dl_mbps: diagnostic_only ? null : (sum < 5 ? int(sum * 92) / 100.0 : int(sum * 0.92 + 0.5))
 	};
 }
 
@@ -183,20 +283,28 @@ function guard_mode() {
 }
 
 function accepted_policy() {
-	const raw = readfile('/tmp/campus-qos/qos_stats.json', 1048576);
-	if (!raw) return null;
-	try { return json(raw); } catch (e) { return null; }
+	return read_record('/tmp/campus-qos/qos_stats.json', 65536);
 }
 
 function reload_service(u) {
 	const enabled = u.get('campusqos', 'main', 'enabled') != '0';
-	const previous = accepted_policy()?.accepted_request;
+	const previous = accepted_policy();
 	if (system(['/etc/init.d/campusqos', 'reload']) !== 0) return false;
 	const state = accepted_policy();
 	if (enabled) {
-		const request = match(readfile('/tmp/campus-qos/policy.conf', 128) ?? '', /^request_id=([A-Za-z0-9]+)\n/);
-		if (!request || state?.accepted_request !== request[1] || previous === request[1] ||
-		    state?.degraded !== false || !(state.policy_generation > 0)) return false;
+		const header = readfile('/tmp/campus-qos/policy.conf', 384) ?? '';
+		const request = match(header, /^request_id=([A-Za-z0-9]+)\n/);
+		const receipt = read_record('/tmp/campus-qos/receipt.json', 4096);
+		if (!request || receipt?.ready !== true || receipt.request_id !== request[1] ||
+		    receipt.phase !== 'applied' || receipt.applied_generation !== receipt.desired_generation ||
+		    state?.accepted_request !== request[1] ||
+		    state?.degraded !== false && state?.validity?.links !== true || !(state.policy_generation > 0)) return false;
+		// A Guard operation can span multiple local reloads with the same request.
+		if (index(header, '\noperation_id=') >= 0) {
+			const reload = match(header, /\nreload_id=([a-f0-9]{32})\n/);
+			if (!reload || previous?.reload_id === reload[1] || receipt.reload_id !== reload[1] ||
+			    state.reload_id !== reload[1]) return false;
+		} else if (previous?.accepted_request === request[1]) return false;
 	} else if (state) {
 		return false;
 	}
@@ -205,19 +313,17 @@ function reload_service(u) {
 	return true;
 }
 
-function valid_ip(ip) {
-	if (type(ip) != 'string') return false;
-	const parts = split(ip, '.');
-	if (length(parts) != 4) return false;
-	for (let octet in parts) {
-		const m = match(octet, /^(0|[1-9][0-9]{0,2})$/);
-		if (!m || m[0] !== octet || +octet > 255) return false;
+function policy_error(u, change) {
+	const get = (key, fallback) => change?.main?.[key] ?? u.get('campusqos', 'main', key) ?? fallback;
+	for (let spec in [['burst_ms',5,200,30], ['game_reserve_pct',0,50,15], ['rtt_thresh_ms',5,200,15]]) {
+		const value = '' + get(spec[0], spec[3]);
+		if (parse_finite_num(value, spec[1], spec[2]) === null ||
+		    (spec[0] != 'rtt_thresh_ms' && !match(value, /^[0-9]+$/))) return 'invalid scalar';
 	}
-	return true;
-}
-
-function policy_error(u) {
-	const get = (key, fallback) => u.get('campusqos', 'main', key) ?? fallback;
+	for (let key in ['dl_mbps','ul_mbps','dl_min_mbps','ul_min_mbps','dl_max_mbps','ul_max_mbps'])
+		if (!exact_rate(get(key, '0'))) return 'invalid rate';
+	for (let key in ['enabled','mwan_sync','mwan_flow_cap','nss_qdisc','game_prio','ecn','autorate'])
+		if (index(['0','1'], get(key, '0')) < 0) return 'invalid flag';
 	if (get('autorate', '0') == '1') {
 		for (let dir in ['dl', 'ul']) {
 			const lo = parse_finite_num(get(dir + '_min_mbps', dir == 'dl' ? 20 : 10), 0.000008, 10000);
@@ -240,31 +346,49 @@ function policy_error(u) {
 		if (!length(keys(ips)) || length(keys(ips)) > 16) return 'expected 1..16 distinct reflectors';
 	}
 	const ports = {};
-	for (let token in split(lc(get('game_ports', '')), /[,\s]+/)) {
+	const raw = lc(get('game_ports', ''));
+	if (raw && match(raw, /(^|,)\s*(,|$)/)) return 'empty port';
+	for (let token in split(raw, /[,\s]+/)) {
 		if (!token) continue;
-		const m = match(token, /^((udp|tcp):)?([0-9]+)$/);
-		if (!m || +m[3] < 1 || +m[3] > 65535) return 'invalid game port';
-		if (m[2] != 'tcp') ports['udp:' + (+m[3])] = true;
-		if (m[2] != 'udp') ports['tcp:' + (+m[3])] = true;
+		const m = match(token, /^((udp|tcp):)?([0-9]+)(-([0-9]+))?$/);
+		if (!m) return 'invalid game port';
+		const hi = +(m[5] ?? m[3]);
+		if (+m[3] < 1 || hi < +m[3] || hi > 65535 || hi - +m[3] >= 256) return 'invalid game port';
+		for (let n = +m[3]; n <= hi; n++) {
+			if (m[2] != 'tcp') ports['udp:' + n] = true;
+			if (m[2] != 'udp') ports['tcp:' + n] = true;
+			if (length(keys(ports)) > 256) return 'more than 256 protocol/port keys';
+		}
 	}
-	if (length(keys(ports)) > 256) return 'more than 256 protocol/port keys';
 	const clients = {};
+	let invalid = false;
+	const validate = (s) => {
+		if (index(['0','1'], s.enabled ?? '1') < 0 || !valid_ip(s.ip) || exists(clients, s.ip) || index(['normal','gaming','bulk'], s.priority ?? 'normal') < 0)
+			invalid = true;
+		else clients[s.ip] = true;
+		for (let key in ['dl_kbps','ul_kbps']) {
+			const text = '' + (s[key] ?? '0');
+			if (!match(text, /^[0-9]+$/) || +text > 10000000) invalid = true;
+		}
+	};
 	u.foreach('campusqos', 'client', (s) => {
-		if ((s.enabled ?? '1') != '1' || !valid_ip(s.ip)) return;
-		if (+s.dl_kbps > 0 || +s.ul_kbps > 0 || (s.priority ?? 'normal') != 'normal')
-			clients[s.ip] = true;
-		else
-			delete clients[s.ip];
+		if (!change?.ip || change.ip !== s.ip) validate(s);
 	});
-	return length(keys(clients)) > 256 ? 'more than 256 active clients' : null;
+	if (change?.row) validate(change.row);
+	return invalid || length(keys(clients)) > 256 ? 'invalid or duplicate client or too many clients' : null;
 }
 
-function save_options(u, sid, options) {
+function save_options(u, sid, options, edit) {
 	if (!sid) return 'cannot create section';
+	if (sid == 'main') {
+		const invalid = policy_error(u, {main: options});
+		if (invalid) return invalid;
+	}
 	for (let key, value in options)
 		if (!u.set('campusqos', sid, key, value)) return 'cannot save option';
 	const error = policy_error(u);
 	if (error) return error;
+	if (edit && !lease_matches(edit.ip, edit.lease_epoch)) return 'lease_changed';
 	if (!u.commit('campusqos')) return 'cannot commit configuration';
 	return reload_service(u) ? null : 'saved but reload failed';
 }
@@ -287,6 +411,7 @@ function update_client(args, priority_only) {
 		return { ok: false, code: 'client_conflict', ip, sections,
 			error: 'IPv4 ' + ip + ' 存在重复配置，请先合并：' + join(', ', sections) };
 	}
+	if (!lease_matches(ip, args.lease_epoch)) return { ok: false, code: 'lease_changed', error: 'lease_changed' };
 	const row = matches[0];
 	const rates = priority_only ? row : args;
 	const dl = parse_finite_num(rates?.dl_kbps ?? 0, 0, 10000000);
@@ -300,15 +425,16 @@ function update_client(args, priority_only) {
 	};
 	if (!row && reset) return result;
 
+	const removing = !priority_only && reset;
+	const options = removing ? {} : priority_only && row ? { priority } :
+		{ enabled: '1', ip, dl_kbps: '' + int(dl), ul_kbps: '' + int(ul), priority };
+	const candidate = removing ? null : { ...(row ?? {}), ...options };
+	const invalid = policy_error(u, { ip, row: candidate });
+	if (invalid) return { ok: false, error: invalid };
 	const sid = row ? row['.name'] : u.add('campusqos', 'client');
-	let options = { priority };
-	if (!priority_only && reset) {
-		if (!u.delete('campusqos', sid)) return { ok: false, error: 'cannot delete client' };
-		options = {};
-	} else if (!priority_only || !row) {
-		options = { enabled: '1', ip, dl_kbps: '' + int(dl), ul_kbps: '' + int(ul), priority };
-	}
-	const error = save_options(u, sid, options);
+	if (removing && !u.delete('campusqos', sid)) return { ok: false, error: 'cannot delete client' };
+	const error = save_options(u, sid, options, args);
+	if (error == 'lease_changed') return { ok: false, code: error, error };
 	return error ? { ok: false, error } : result;
 }
 
@@ -328,11 +454,19 @@ function weighted_paths() {
 	const file = '/tmp/campus-mwan/mwan_stats.json';
 	const meta = stat(file);
 	const now = time();
-	if (!meta || meta.size > 65536 || meta.mtime > now || now - meta.mtime > 15) return null;
+	if (!meta || meta.size > 65536) return null;
 	try {
-		const mw = json(readfile(file, 65537));
-		if (mw?.enabled !== true || mw.mode !== 'weighted' || type(mw.ts) != 'int' ||
-		    mw.ts > now || now - mw.ts > 15 || type(mw.wans) != 'array' ||
+		const mw = read_record(file, 65536);
+		const clock = fresh(mw, 'campus-mwan', 10000);
+		let verified = false;
+		if (mw?.schema_version != null) {
+			const r = read_record('/tmp/campus-mwan/receipt.json', 4096);
+			if (!clock || clock.stale || !mw.validity?.topology || !mw.validity?.capacity || !r?.ready ||
+			    r.boot_id !== mw.boot_id || r.instance_id !== mw.instance_id || r.applied_generation !== mw.applied_generation ||
+			    r.operation_id !== mw.operation_id) return null;
+			verified = true;
+		} else if (meta.mtime > now || now - meta.mtime > 15 || type(mw?.ts) != 'int' || mw.ts > now || now - mw.ts > 15) return null;
+		if (mw?.enabled !== true || mw.mode !== 'weighted' || type(mw.wans) != 'array' ||
 		    length(mw.wans) > 24 || mw.global?.configured_wans !== length(mw.wans)) return null;
 		const paths = {};
 		const candidates = [];
@@ -346,7 +480,7 @@ function weighted_paths() {
 			if (!m || m[0] !== dev || dev == '.' || index(dev, '..') >= 0 ||
 			    type(w.up) != 'bool' || type(gateway) != 'string' ||
 			    (gateway && !iptoarr(gateway))) return null;
-			if (!w.up) continue;
+			if (!w.up || (verified && (!w.accept_new || !w.route_ready || w.maturity != 'mature'))) continue;
 			healthy++;
 			if (!paths[dev]) {
 				paths[dev] = {};
@@ -362,7 +496,7 @@ function weighted_paths() {
 		     mw.effective_configured_wans < eligible || mw.effective_configured_wans > length(mw.wans))) return null;
 		if (healthy !== mw.global?.healthy_wans || type(eligible) != 'int' ||
 		    eligible < 0 || eligible > healthy) return null;
-		return { eligible, candidates, paths: count };
+		return { eligible, candidates, paths: count, verified, topology: mw.topology_generation ?? null };
 	} catch (e) {
 		return null;
 	}
@@ -370,14 +504,89 @@ function weighted_paths() {
 
 function cap_state(u, weighted) {
 	return {
-		sync: u.get('campusqos', 'main', 'mwan_sync') == '1' ? 1 : 0,
+		sync: (u.get('campusqos', 'main', 'mwan_sync') ?? '1') == '1' ? 1 : 0,
 		ul: u.get('campusqos', 'main', 'ul_mbps') ?? '0',
 		lines: max(1, weighted?.eligible ?? 1),
 		autorate: u.get('campusqos', 'main', 'autorate') == '1' ? 1 : 0
 	};
 }
 
+function run_speedtest(req) {
+	const custom = trim('' + (req.args?.url ?? ''));
+	const urls = [];
+	if (custom != '') {
+		const source = custom_source(custom);
+		if (!source) return { ok: false, error: 'invalid or unreachable speedtest URL' };
+		push(urls, source);
+	}
+	push(urls, { name: 'Cloudflare Edge', url: 'https://speed.cloudflare.com/__down?bytes=25000000' });
+	push(urls, { name: '阿里云镜像', url: 'https://mirrors.aliyun.com/ubuntu/ls-lR.gz' });
+	push(urls, { name: '腾讯云镜像', url: 'https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz' });
+
+	const u = cursor();
+	if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
+	const weighted = weighted_paths();
+	const state = cap_state(u, weighted);
+	const candidates = weighted && length(weighted.candidates)
+		? weighted.candidates : [{ name: 'default', dev: '' }];
+	const eligible = state.lines;
+	const identity_ok = weighted ? weighted.verified && weighted.eligible > 0 && weighted.paths === eligible : !state.sync;
+	const deadline = time() + 15;
+	let result = null;
+	for (let source in urls) {
+		if (time() + 5 > deadline) break;
+		const transfers = sample_transfers(source, candidates);
+		if (!length(transfers)) continue;
+		result = speed_verdict(transfers, eligible, length(candidates), identity_ok);
+		result.source = source.name;
+		// Preserve a partial HTTP result for diagnosis. Only try the
+		// next mirror when the current one is unreachable.
+		if (length(filter(transfers, (r) => r.http_code == 200 || r.http_code == 206))) break;
+	}
+	const current = weighted_paths();
+	if (result && (current?.topology !== weighted?.topology || current?.eligible !== weighted?.eligible)) {
+		result.complete = false;
+		result.diagnostic_only = true;
+		result.rec_dl_mbps = result.rec_per_wan_dl_mbps = result.rec_agg_dl_mbps = null;
+	}
+	if (!result) return { ok: false, complete: false, diagnostic_only: true, error: '测速失败' };
+	result.mwan_multi = eligible > 1;
+	result.mwan_mode = weighted ? 'weighted' : '';
+	result.cap_state = state;
+	result.existing_dl_cap = +(u.get('campusqos', 'main', 'dl_mbps') ?? 0);
+	result.existing_ul_cap = +state.ul;
+	result.existing_mwan_sync = state.sync == 1;
+	result.autorate = state.autorate == 1;
+	if (!result.diagnostic_only) {
+		result.rec_ul_mbps = +state.ul;
+		result.rec_per_wan_ul_mbps = +state.ul;
+		result.rec_agg_ul_mbps = +state.ul;
+	}
+	return result;
+}
+
+function diagnostic(req) {
+	const slot = open('/var/lock/campuswrt-diagnostic.lock', 'a', 0600);
+	if (!slot || !slot.lock('xn')) {
+		if (slot) slot.close();
+		return { ok: false, code: 'busy', retry_after_s: 5 };
+	}
+	let result;
+	try {
+		const state = status_view();
+		const budget = read_record('/tmp/campuswrt/budget.json', 4096);
+		result = state.pressure !== 'normal' || budget?.tier_mib == 128
+			? { ok: false, code: 'pressure', retry_after_s: 10 } : run_speedtest(req);
+	} catch (e) { result = { ok: false, code: 'diagnostic_failed' }; }
+	slot.close();
+	return result;
+}
+
 const methods = {
+	summary_v2: {
+		args: {},
+		call: (req) => length(keys(req?.args ?? {})) ? { ok: false, code: 'invalid_argument' } : summary()
+	},
 	stats: {
 		args: { include_cap_state: 0 },
 		call: function(req) {
@@ -386,29 +595,12 @@ const methods = {
 				const u = cursor();
 				if (u && u.load('campusqos')) caps = cap_state(u, weighted_paths());
 			}
-			const mode = guard_mode();
-			const guard_clear_ecn = (mode == 'single_pc' || mode == 'dual_split');
-			const raw = readfile('/tmp/campus-qos/qos_stats.json', 1048576);
-			let data = null;
-			if (raw) {
-				try { data = json(raw); } catch (e) {}
-			}
-			if (type(data) != 'object' || type(data.clients) != 'array') {
-				return {
-					running: false, guard_clear_ecn, cap_state: caps,
-					ts: time(),
-					global: { dl_bps: 0, ul_bps: 0, game_pps: 0, rx_bytes: 0, tx_bytes: 0, game_pkts: 0, dl_dropped: 0, ul_dropped: 0 },
-					clients: []
-				};
-			}
-			const leases = read_lease_map();
-			const age = time() - (data.ts ?? 0);
-			data.guard_clear_ecn = guard_clear_ecn;
+			const data = status_view();
 			if (caps) data.cap_state = caps;
-			const interval = min(10000, max(250, +(data.stats_interval_ms ?? 1000)));
-			data.running = (age >= -5 && age < max(10, interval / 500 + 2));
-			for (let c in (data.clients ?? [])) {
-				c.host = leases[c.ip] ?? '';
+			const leases = length(data.clients) ? read_lease_map() : null;
+			for (let c in data.clients) {
+				c.host = leases?.[c.ip]?.host ?? '';
+				c.lease_epoch = leases?.[c.ip]?.epoch ?? 'unknown';
 			}
 			return data;
 		}
@@ -416,7 +608,7 @@ const methods = {
 
 	set_client: {
 		args: {
-			ip: 'ip',
+			ip: 'ip', lease_epoch: '',
 			dl_kbps: 0,
 			ul_kbps: 0,
 			priority: 'normal'
@@ -425,7 +617,7 @@ const methods = {
 	},
 
 	set_client_priority: {
-		args: { ip: 'ip', priority: 'normal' },
+		args: { ip: 'ip', lease_epoch: '', priority: 'normal' },
 		call: (req) => update_client(req.args, true)
 	},
 
@@ -480,58 +672,7 @@ const methods = {
 		}
 	},
 
-	speedtest: {
-		args: {
-			url: ''
-		},
-		call: function(req) {
-			const custom = trim('' + (req.args?.url ?? ''));
-			const urls = [];
-			if (custom != '') {
-				const source = custom_source(custom);
-				if (!source) return { ok: false, error: 'invalid or unreachable speedtest URL' };
-				push(urls, source);
-			}
-			push(urls, { name: 'Cloudflare Edge', url: 'https://speed.cloudflare.com/__down?bytes=25000000' });
-			push(urls, { name: '阿里云镜像', url: 'https://mirrors.aliyun.com/ubuntu/ls-lR.gz' });
-			push(urls, { name: '腾讯云镜像', url: 'https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz' });
-
-			const u = cursor();
-			if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
-			const weighted = weighted_paths();
-			const state = cap_state(u, weighted);
-			const candidates = weighted && length(weighted.candidates)
-				? weighted.candidates : [{ name: 'default', dev: '' }];
-			const eligible = state.lines;
-			const identity_ok = !weighted || (weighted.eligible > 0 && weighted.paths === eligible);
-			const deadline = time() + 15;
-			let result = null;
-			for (let source in urls) {
-				if (time() + 5 > deadline) break;
-				const transfers = sample_transfers(source, candidates);
-				if (!length(transfers)) continue;
-				result = speed_verdict(transfers, eligible, length(candidates), identity_ok);
-				result.source = source.name;
-				// Preserve a partial HTTP result for diagnosis. Only try the
-				// next mirror when the current one is unreachable.
-				if (length(filter(transfers, (r) => r.http_code == 200 || r.http_code == 206))) break;
-			}
-			if (!result) return { ok: false, complete: false, diagnostic_only: true, error: '测速失败' };
-			result.mwan_multi = eligible > 1;
-			result.mwan_mode = weighted ? 'weighted' : '';
-			result.cap_state = state;
-			result.existing_dl_cap = +(u.get('campusqos', 'main', 'dl_mbps') ?? 0);
-			result.existing_ul_cap = +state.ul;
-			result.existing_mwan_sync = state.sync == 1;
-			result.autorate = state.autorate == 1;
-			if (!result.diagnostic_only) {
-				result.rec_ul_mbps = +state.ul;
-				result.rec_per_wan_ul_mbps = +state.ul;
-				result.rec_agg_ul_mbps = +state.ul;
-			}
-			return result;
-		}
-	},
+	speedtest: { args: { url: '' }, call: diagnostic },
 
 	reload: {
 		call: function() {

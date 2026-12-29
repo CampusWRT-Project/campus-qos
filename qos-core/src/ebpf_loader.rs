@@ -3,8 +3,9 @@ use std::fs;
 use std::path::Path;
 
 use aya::maps::{Array, HashMap as BpfHashMap, MapError, PerCpuArray};
-use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{Ebpf, EbpfLoader};
+pub(crate) use links::lan_index;
+use links::LanLinks;
 use qos_common::{ClientPolicy, ClientState, GlobalClock, GlobalConfig, GlobalState};
 
 use crate::policy::LoadedPolicy;
@@ -21,62 +22,6 @@ pub struct QosEbpfEngine {
 struct PolicyMaps {
     clients: HashMap<u32, ClientPolicy>,
     ports: HashMap<u32, u8>,
-}
-
-struct LanLinks {
-    ifindex: u32,
-    // Owning both handles makes a partial attach failure and replacement
-    // drop precisely our links. Never remove a shared clsact qdisc.
-    _hooks: [tc::SchedClassifierLink; 2],
-}
-
-fn lan_index(iface: &str) -> Result<u32, String> {
-    let raw = fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
-        .map_err(|e| format!("read {iface} ifindex: {e}"))?;
-    raw.trim()
-        .parse()
-        .map_err(|e| format!("invalid {iface} ifindex: {e}"))
-}
-
-enum Attachment {
-    Initial,
-    Replacement,
-}
-
-impl LanLinks {
-    fn attach(bpf: &mut Ebpf, iface: &str, ifindex: u32, mode: Attachment) -> Result<Self, String> {
-        if let Err(e) = tc::qdisc_add_clsact(iface) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                eprintln!("[qos-core] clsact setup on {iface}: {e}, trying TC attachment");
-            }
-        }
-        let mut attach = |name: &str, direction| {
-            let prog: &mut SchedClassifier = bpf
-                .program_mut(name)
-                .ok_or_else(|| format!("missing program {name}"))?
-                .try_into()
-                .map_err(|e| format!("cast {name}: {e}"))?;
-            if matches!(mode, Attachment::Initial) {
-                prog.load().map_err(|e| format!("load {name}: {e}"))?;
-            }
-            let id = prog
-                .attach(iface, direction)
-                .map_err(|e| format!("attach {name} on {iface}: {e}"))?;
-            prog.take_link(id)
-                .map_err(|e| format!("take {name} link: {e}"))
-        };
-        let hooks = [
-            attach("qos_lan_egress", TcAttachType::Egress)?,
-            attach("qos_lan_ingress", TcAttachType::Ingress)?,
-        ];
-        if lan_index(iface)? != ifindex {
-            return Err(format!("{iface} changed while attaching"));
-        }
-        Ok(Self {
-            ifindex,
-            _hooks: hooks,
-        })
-    }
 }
 
 fn removed(result: Result<(), MapError>) -> Result<(), MapError> {
@@ -190,13 +135,13 @@ impl QosEbpfEngine {
             .map_err(|e| format!("failed to read eBPF object {}: {e}", obj_path.display()))?;
         let mut loader = EbpfLoader::new();
         loader.btf(None);
-        let mut bpf = loader
+        let bpf = loader
             .load(&bytes)
             .map_err(|e| format!("failed to load qos-ebpf ELF: {e}"))?;
         drop(loader);
         drop(bytes);
 
-        let links = LanLinks::attach(&mut bpf, iface, lan_index(iface)?, Attachment::Initial)?;
+        let links = LanLinks::default();
         let mut engine = Self {
             bpf,
             iface: iface.to_string(),
@@ -205,6 +150,7 @@ impl QosEbpfEngine {
             needs_full_resync: false,
         };
         engine.apply_policy(policy, flow)?;
+        engine.reconcile_links()?;
         Ok(engine)
     }
 
@@ -212,17 +158,13 @@ impl QosEbpfEngine {
         self.links.ifindex
     }
 
-    pub fn reconcile_links(&mut self) -> Result<(), String> {
+    pub fn reconcile_links(&mut self) -> Result<bool, String> {
         let index = lan_index(&self.iface)?;
-        if index != self.links.ifindex {
-            self.links =
-                LanLinks::attach(&mut self.bpf, &self.iface, index, Attachment::Replacement)?;
-            eprintln!(
-                "[qos-core] reattached both TC hooks on {} ifindex={index}",
-                self.iface
-            );
-        }
-        Ok(())
+        self.links.reconcile(&mut self.bpf, &self.iface, index)
+    }
+
+    pub fn verify_links(&self) -> Result<(), String> {
+        self.links.verify(&self.iface)
     }
 
     /// On uncertainty, discover even keys introduced by a rejected policy,
@@ -248,9 +190,7 @@ impl QosEbpfEngine {
         }
         self.write_policy(policy)?;
         self.update_flow_cap(flow.0, flow.1)?;
-        if recovering {
-            self.verify_policy()?;
-        }
+        self.verify_policy()?;
         self.needs_full_resync = false;
         Ok(())
     }
@@ -263,21 +203,30 @@ impl QosEbpfEngine {
         )
         .map_err(|e| e.to_string())?;
         let mut current = PolicyMaps::default();
-        for entry in clients.iter() {
-            let (ip, value) = entry.map_err(|e| e.to_string())?;
+        for key in clients.keys() {
+            let ip = key.map_err(|e| e.to_string())?;
+            if current.clients.len() >= 256 || current.clients.contains_key(&ip) {
+                return Err("unstable client map".into());
+            }
+            let value = clients.get(&ip, 0).map_err(|e| e.to_string())?;
             current.clients.insert(ip, value);
         }
-        if let Some(raw) = self.bpf.map("CUSTOM_PORTS") {
+        {
+            let raw = self.bpf.map("CUSTOM_PORTS").ok_or("missing CUSTOM_PORTS")?;
             let ports = BpfHashMap::<_, u32, u8>::try_from(raw).map_err(|e| e.to_string())?;
-            for entry in ports.iter() {
-                let (key, value) = entry.map_err(|e| e.to_string())?;
+            for entry in ports.keys() {
+                let key = entry.map_err(|e| e.to_string())?;
+                if current.ports.len() >= 256 || current.ports.contains_key(&key) {
+                    return Err("unstable port map".into());
+                }
+                let value = ports.get(&key, 0).map_err(|e| e.to_string())?;
                 current.ports.insert(key, value);
             }
         }
         Ok(current)
     }
 
-    fn verify_policy(&self) -> Result<(), String> {
+    pub fn verify_policy(&self) -> Result<(), String> {
         let actual = self.read_policy_maps()?;
         if actual.clients != self.applied.clients
             || actual.ports.len() != self.applied.ports.len()
@@ -296,13 +245,15 @@ impl QosEbpfEngine {
         if global.get(&0, 0).ok() != self.applied.global {
             return Err("GLOBAL_CFG readback mismatch".into());
         }
-        if let Some(raw) = self.bpf.map("OPT_FLAGS") {
+        {
+            let raw = self.bpf.map("OPT_FLAGS").ok_or("missing OPT_FLAGS")?;
             let flags = Array::<_, u32>::try_from(raw).map_err(|e| e.to_string())?;
             if flags.get(&0, 0).ok() != self.applied.flags {
                 return Err("OPT_FLAGS readback mismatch".into());
             }
         }
-        if let Some(raw) = self.bpf.map("FLOW_CAP") {
+        {
+            let raw = self.bpf.map("FLOW_CAP").ok_or("missing FLOW_CAP")?;
             let flow = Array::<_, u64>::try_from(raw).map_err(|e| e.to_string())?;
             if [flow.get(&0, 0).ok(), flow.get(&1, 0).ok()] != self.applied.flow {
                 return Err("FLOW_CAP readback mismatch".into());
@@ -329,7 +280,11 @@ impl QosEbpfEngine {
             })?;
         }
 
-        if let Some(raw) = self.bpf.map_mut("CUSTOM_PORTS") {
+        {
+            let raw = self
+                .bpf
+                .map_mut("CUSTOM_PORTS")
+                .ok_or("missing CUSTOM_PORTS")?;
             let mut ports = BpfHashMap::<_, u32, u8>::try_from(raw)
                 .map_err(|e| format!("CUSTOM_PORTS cast failed: {e}"))?;
             self.applied.ports(&policy.custom_ports, |key, value| {
@@ -341,8 +296,8 @@ impl QosEbpfEngine {
             })?;
         }
 
-        // Older objects lack these optional lookup hints.
-        if let Some(raw) = self.bpf.map_mut("OPT_FLAGS") {
+        {
+            let raw = self.bpf.map_mut("OPT_FLAGS").ok_or("missing OPT_FLAGS")?;
             let mut flags = Array::<_, u32>::try_from(raw)
                 .map_err(|e| format!("OPT_FLAGS cast failed: {e}"))?;
             self.applied.flags(|v| {
@@ -369,12 +324,15 @@ impl QosEbpfEngine {
             .map_err(|e| format!("GLOBAL_CFG cast failed: {e}"))?;
         self.applied.global(cfg, || {
             gmap.set(0, cfg, 0)
-                .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))
+                .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))?;
+            if gmap.get(&0, 0).ok() != Some(cfg) {
+                return Err("GLOBAL_CFG scalar readback mismatch".into());
+            }
+            Ok(())
         })
     }
 
-    /// Updates optional `FLOW_CAP` BPF map (`[0]=dl_bps, [1]=ul_bps`) for multi-WAN per-flow protection.
-    /// Gracefully no-ops if an older eBPF ELF without `FLOW_CAP` is loaded.
+    /// Updates required `FLOW_CAP` BPF map (`[0]=dl_bps, [1]=ul_bps`) for multi-WAN per-flow protection.
     pub fn update_flow_cap(&mut self, flow_dl_bps: u64, flow_ul_bps: u64) -> Result<(), String> {
         let result = self.write_flow_cap(flow_dl_bps, flow_ul_bps);
         self.needs_full_resync |= result.is_err();
@@ -382,13 +340,18 @@ impl QosEbpfEngine {
     }
 
     fn write_flow_cap(&mut self, flow_dl_bps: u64, flow_ul_bps: u64) -> Result<(), String> {
-        if let Some(raw) = self.bpf.map_mut("FLOW_CAP") {
+        {
+            let raw = self.bpf.map_mut("FLOW_CAP").ok_or("missing FLOW_CAP")?;
             let mut fmap: Array<_, u64> = raw
                 .try_into()
                 .map_err(|e| format!("FLOW_CAP cast failed: {e}"))?;
             self.applied.flow([flow_dl_bps, flow_ul_bps], |i, v| {
                 fmap.set(i, v, 0)
-                    .map_err(|e| format!("FLOW_CAP[{i}] set failed: {e}"))
+                    .map_err(|e| format!("FLOW_CAP[{i}] set failed: {e}"))?;
+                if fmap.get(&i, 0).ok() != Some(v) {
+                    return Err(format!("FLOW_CAP[{i}] scalar readback mismatch"));
+                }
+                Ok(())
             })?;
         }
         Ok(())
@@ -556,5 +519,246 @@ mod tests {
             .is_err());
         assert_eq!(writes(&mut cache, &p), 1);
         assert_eq!(cache.clients, p.clients);
+    }
+}
+
+mod links {
+    use aya::programs::{tc, SchedClassifier, TcAttachType};
+    use aya::Ebpf;
+    use std::{fs, process::Command};
+
+    pub(crate) fn lan_index(iface: &str) -> Result<u32, String> {
+        if !crate::mwan_snapshot::valid_dev(iface) {
+            return Err("invalid LAN device".into());
+        }
+        fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
+            .map_err(|e| e.to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "invalid ifindex".into())
+    }
+
+    // BPF_PROG_QUERY with link_ids. Aya 0.13's query_tcx returns only program IDs.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Query {
+        ifindex: u32,
+        attach_type: u32,
+        flags: u32,
+        attach_flags: u32,
+        prog_ids: u64,
+        count: u32,
+        pad: u32,
+        prog_flags: u64,
+        link_ids: u64,
+        link_flags: u64,
+        revision: u64,
+    }
+    fn tcx(index: u32, dir: TcAttachType, program: u32) -> Result<Option<u32>, String> {
+        let mut programs = [0u32; 64];
+        let mut ids = [0u32; 64];
+        let mut query = Query {
+            ifindex: index,
+            attach_type: if dir == TcAttachType::Ingress { 46 } else { 47 },
+            prog_ids: programs.as_mut_ptr() as u64,
+            link_ids: ids.as_mut_ptr() as u64,
+            count: ids.len() as u32,
+            ..Default::default()
+        };
+        let size = std::mem::size_of::<Query>();
+        // SAFETY: query matches bpf_attr.query and both writable arrays live through the call.
+        let ret = unsafe { libc::syscall(libc::SYS_bpf, 16, &mut query, size) };
+        if ret != 0 || query.count as usize > ids.len() {
+            return Err(format!("TCX query: {}", std::io::Error::last_os_error()));
+        }
+        let mut matches = programs
+            .iter()
+            .zip(ids)
+            .take(query.count as usize)
+            .filter(|(p, _)| **p == program);
+        let id = matches.next().map(|(_, id)| id);
+        if id == Some(0) || matches.next().is_some() {
+            return Err("ambiguous TCX owner".into());
+        }
+        Ok(id)
+    }
+
+    fn classic_owned(text: &str, priority: u16, handle: u32, program: u32) -> Result<bool, String> {
+        for line in text.lines().filter(|line| line.contains(" bpf ")) {
+            let field = |key: &str| line.split_whitespace().skip_while(|w| *w != key).nth(1);
+            if field("pref").and_then(|s| s.parse().ok()) != Some(priority) {
+                continue;
+            }
+            let Some(h) = field("handle") else {
+                continue;
+            };
+            if u32::from_str_radix(h.trim_start_matches("0x"), 16).ok() != Some(handle) {
+                continue;
+            }
+            if field("id").and_then(|s| s.parse().ok()) != Some(program) {
+                return Err("classic filter replaced or unreadable".into());
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    struct Hook {
+        link: tc::SchedClassifierLink,
+        program: u32,
+        direction: TcAttachType,
+        tcx_id: Option<u32>,
+    }
+    impl Hook {
+        fn live(&self, iface: &str, index: u32) -> Result<bool, String> {
+            if let Some(expected) = self.tcx_id {
+                return match tcx(index, self.direction, self.program)? {
+                    None => Ok(false),
+                    Some(id) if id == expected => Ok(true),
+                    Some(_) => Err("TCX link identity changed".into()),
+                };
+            }
+            let dir = if self.direction == TcAttachType::Ingress {
+                "ingress"
+            } else {
+                "egress"
+            };
+            let out = Command::new("tc")
+                .args(["filter", "show", "dev", iface, dir])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() || out.stdout.len() > 16384 {
+                return Err("classic TC query failed".into());
+            }
+            classic_owned(
+                &String::from_utf8_lossy(&out.stdout),
+                self.link.priority().map_err(|e| e.to_string())?,
+                self.link.handle().map_err(|e| e.to_string())?,
+                self.program,
+            )
+        }
+
+        fn attach(
+            bpf: &mut Ebpf,
+            iface: &str,
+            index: u32,
+            name: &str,
+            direction: TcAttachType,
+        ) -> Result<Self, String> {
+            let prog: &mut SchedClassifier = bpf
+                .program_mut(name)
+                .ok_or("missing classifier")?
+                .try_into()
+                .map_err(|e| format!("{e}"))?;
+            if prog.fd().is_err() {
+                prog.load().map_err(|e| format!("load {name}: {e}"))?;
+            }
+            let program = prog.info().map_err(|e| e.to_string())?.id();
+            let link_id = prog
+                .attach(iface, direction)
+                .map_err(|e| format!("attach {name}: {e}"))?;
+            let link = prog.take_link(link_id).map_err(|e| e.to_string())?;
+            let tcx_id = if link.priority().is_ok() {
+                None
+            } else {
+                Some(tcx(index, direction, program)?.ok_or("missing new TCX link")?)
+            };
+            Ok(Self {
+                link,
+                program,
+                direction,
+                tcx_id,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct LanLinks {
+        pub(super) ifindex: u32,
+        hooks: [Option<Hook>; 2],
+        iface: String,
+    }
+    impl LanLinks {
+        pub(super) fn verify(&self, iface: &str) -> Result<(), String> {
+            if self.ifindex != lan_index(iface)? {
+                return Err("changed LAN ifindex".into());
+            }
+            for slot in &self.hooks {
+                if !slot
+                    .as_ref()
+                    .ok_or("missing hook")?
+                    .live(iface, self.ifindex)?
+                {
+                    return Err("hook detached".into());
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn reconcile(
+            &mut self,
+            bpf: &mut Ebpf,
+            iface: &str,
+            index: u32,
+        ) -> Result<bool, String> {
+            if self.ifindex != index {
+                *self = Self {
+                    ifindex: index,
+                    iface: iface.to_owned(),
+                    hooks: [None, None],
+                };
+            }
+            let mut changed = false;
+            for (slot, (name, dir)) in self.hooks.iter_mut().zip([
+                ("qos_lan_egress", TcAttachType::Egress),
+                ("qos_lan_ingress", TcAttachType::Ingress),
+            ]) {
+                if let Some(h) = slot {
+                    if h.live(iface, index)? {
+                        continue;
+                    }
+                    // Release the old handle before tc can recycle its priority.
+                    *slot = None;
+                }
+                if let Err(e) = tc::qdisc_add_clsact(iface) {
+                    if e.kind() != std::io::ErrorKind::AlreadyExists {
+                        eprintln!("[qos-core] clsact: {e}");
+                    }
+                }
+                *slot = Some(Hook::attach(bpf, iface, index, name, dir)?);
+                changed = true;
+            }
+            if changed {
+                self.verify(iface)?;
+                eprintln!("[qos-core] verified ingress and egress on {iface} ifindex={index}");
+            }
+            Ok(changed)
+        }
+    }
+    impl Drop for LanLinks {
+        fn drop(&mut self) {
+            // Aya removes classic links by priority/handle. Never let its destructor
+            // remove a replacement filter when ownership has been lost.
+            for hook in self.hooks.iter_mut().filter_map(Option::take) {
+                if hook.tcx_id.is_none()
+                    && (lan_index(&self.iface).ok() != Some(self.ifindex)
+                        || hook.live(&self.iface, self.ifindex) != Ok(true))
+                {
+                    std::mem::forget(hook.link);
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn p1_classic_owner() {
+            let s = "filter protocol all pref 55 bpf chain 0 handle 0xa id 12 tag 9911";
+            assert_eq!(classic_owned(s, 55, 10, 12), Ok(true));
+            assert!(classic_owned(s, 55, 10, 11).is_err());
+            assert_eq!(classic_owned(s, 56, 10, 12), Ok(false));
+            assert_eq!(classic_owned("", 55, 10, 12), Ok(false));
+        }
     }
 }

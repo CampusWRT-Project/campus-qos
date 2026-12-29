@@ -4,12 +4,24 @@ let rows = [];
 let mw = null;
 let commits = 0, guards = 0, generation = 0;
 let failure = '';
-let status = null;
+let status = null, leases = '', locked = false;
+let receipt = null;
+let managed = false;
+function request_id() { return managed ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' : 'req' + generation; }
+function reload_id() { return sprintf('%032d', generation); }
+function open(path, mode, perm) {
+	return { lock: (flags) => flags == 'xn' && !locked, close: () => true };
+}
 
 function stat(file) { return mw ? { size: 1024, mtime: time() } : null; }
 function readfile(file) {
+	if (file == '/tmp/dhcp.leases') return leases;
+	if (file == '/proc/uptime') return '120.00 45.70';
+	if (file == '/proc/sys/kernel/random/boot_id') return 'boot';
+	if (file == '/tmp/campus-qos/receipt.json') return sprintf('%J', receipt);
 	if (index(file, 'mwan_stats') >= 0) return sprintf('%J', mw);
-	if (index(file, 'policy.conf') >= 0) return 'request_id=req' + generation + '\n';
+	if (index(file, 'policy.conf') >= 0) return 'request_id=' + request_id() + '\n' +
+		(managed ? 'operation_id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nreload_id=' + reload_id() + '\n' : '');
 	return status ? sprintf('%J', status) : null;
 }
 function access() { return true; }
@@ -24,9 +36,12 @@ function system(command) {
 	generation++;
 	if (main.enabled == '0') status = null;
 	else if (failure != 'stale') status = {
-		accepted_request: 'req' + generation, policy_generation: generation,
+		accepted_request: request_id(), policy_generation: generation, reload_id: managed ? reload_id() : null,
 		degraded: failure == 'degraded', ts: time(), clients: []
 	};
+	receipt = { request_id: request_id(), ready: failure != 'degraded', phase: 'applied',
+		reload_id: managed && failure != 'old_receipt' ? reload_id() : null,
+		applied_generation: generation, desired_generation: generation };
 	return 0;
 }
 function cursor() {
@@ -151,10 +166,68 @@ assert(methods.reload.call().ok && guards == before + 1);
 main.enabled = '0';
 assert(methods.reload.call().ok && guards == before + 2);
 print('Guard blocked on reload failure, stale acceptance and degradation, verified reload and disable PASS\n');
+main.enabled = '1';
+managed = true;
+assert(methods.reload.call().ok && methods.reload.call().ok && guards == before + 4);
+for (let fault in ['stale', 'old_receipt']) {
+	failure = fault;
+	assert(!methods.reload.call().ok && guards == before + 4);
+}
+failure = '';
+managed = false;
+main.enabled = '0';
+print('managed reload accepts a new acknowledgement for the same request, rejects stale stats and receipts PASS\n');
 for (let speeds in [[100,30],[65,65]]) {
 	const verdict = speed_verdict(map(speeds, (dl_mbps) => ({ ok: true, dl_mbps, bytes: 100000 })), 2, 2, true);
 	assert(verdict.complete && verdict.asymmetric == (speeds[0] == 100));
 	assert(verdict.asymmetric ? verdict.rec_dl_mbps === null : verdict.rec_dl_mbps == 60);
 	print('speed ', speeds, ' asymmetric=', verdict.asymmetric, ' recommendation=', sprintf('%J', verdict.rec_dl_mbps), '\n');
 }
+assert(speed_verdict([{ ok: true, dl_mbps: 0.5, bytes: 100000 }], 1, 1, true).rec_dl_mbps == 0.46);
+for (let bad in ['NaN', '0.000001', '0.000009', '1e9', '-1']) assert(!exact_rate(bad));
+for (let good in ['12.350', '0.000008', '0']) assert(exact_rate(good));
+main.game_ports = '1-129'; assert(policy_error(cursor()));
+const original_rate = main.dl_mbps;
+const original_commits = commits;
+assert(!dispatch({dl_mbps: 1234}).ok && main.dl_mbps === original_rate && commits == original_commits);
+assert(!methods.set_client.call({args:{ip,dl_kbps:1234}}).ok && length(rows) == 0 && commits == original_commits);
+main.game_ports = '1-128'; assert(!policy_error(cursor()));
+delete main.game_ports;
+status = null;
+assert(methods.summary_v2.call({args:{}}).schema_version === 2);
+let gap = methods.stats.call();
+assert(gap.running === false && gap.ts === null && gap.global.dl_bps === null && gap.global.ul_bps === null);
+status = { schema_version: 2, producer: 'campus-qos', role: 'main', instance_start_ms: 1,
+	boot_id: 'boot', instance_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', seq: 1,
+	monotonic_ms: 115000, published_ms: 115100, valid_for_ms: 5000, ts: 222, clients: [], global: {},
+	pressure: 'normal', reason: 'ok', rates_valid: true, validity: { counters: true }, coverage_state: 'complete',
+	directions: { up: { valid: true, coverage_state: 'complete', bytes_per_s: 0 },
+		down: { valid: true, coverage_state: 'complete', bytes_per_s: 123 } } };
+gap = methods.stats.call();
+assert(!gap.running && gap.reason == 'stale' && gap.global.ul_bps === null);
+status.monotonic_ms = 115001;
+assert(methods.stats.call().global.ul_bps === 0 && methods.stats.call().global.dl_bps === 123);
+status.directions.up.valid = false;
+assert(methods.stats.call().global.ul_bps === null);
+status.ecn_policy = 'explicit_clear'; assert(methods.stats.call().guard_clear_ecn === true);
+status.ecn_policy = 'unknown'; assert(methods.stats.call().guard_clear_ecn === null);
+status.reason = 'SECRET_CANARY'; status.clients = [{ ip, token: 'SECRET_CANARY' }];
+status.nested = { password: 'SECRET_CANARY' };
+const safe = methods.summary_v2.call({args:{}});
+assert(safe.schema_version === 2);
+print('summary_v2 ' + sprintf('%J', safe) + '\n');
+assert(safe.reason == 'unknown' && index(sprintf('%J', safe), 'SECRET_CANARY') < 0);
+assert(!methods.summary_v2.call({args:{role:'admin'}}).ok);
+locked = true; assert(methods.speedtest.call({args:{}}).code == 'busy'); locked = false;
+status.pressure = 'critical'; assert(methods.speedtest.call({args:{}}).code == 'pressure');
+leases = (time()+120) + ' aa:bb:cc:dd:ee:ff ' + ip + ' host *';
+const old = methods.stats.call().clients[0].lease_epoch;
+assert(old && old != 'unknown' && lease_matches(ip,old));
+const saved = commits;
+leases = replace(leases,'aa:bb','00:11');
+assert(methods.set_client.call({args:{ip,lease_epoch:old,dl_kbps:100}}).code == 'lease_changed');
+assert(methods.set_client_priority.call({args:{ip,priority:'gaming',lease_epoch:old}}).code == 'lease_changed');
+leases = '1 aa:bb:cc:dd:ee:ff ' + ip + ' host *';
+assert(!lease_matches(ip,old) && commits == saved);
+print('summary_v2 redaction, no arguments, true zero vs null/stale, ECN evidence, job quota, lease replacement PASS\n');
 print('rpc tests PASS\n');

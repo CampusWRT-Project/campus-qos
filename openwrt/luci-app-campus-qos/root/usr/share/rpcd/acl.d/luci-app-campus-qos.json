@@ -1,17 +1,23 @@
 {
   "luci-app-campus-qos": {
-    "description": "Grant UCI and ubus RPC access for CampusQoS",
-    "read": {
-      "uci": [ "campusqos" ],
-      "ubus": {
-        "luci.campusqos": [ "stats" ]
-      }
-    },
+    "description": "CampusQoS dashboard and settings",
+    "read": { "ubus": { "luci.campusqos": [ "summary_v2" ] } },
     "write": {
       "uci": [ "campusqos" ],
-      "ubus": {
-        "luci.campusqos": [ "set_client", "set_client_priority", "apply_caps", "speedtest", "reload" ]
-      }
+      "ubus": { "luci.campusqos": [ "stats", "set_client", "set_client_priority", "apply_caps", "reload" ] }
     }
+  },
+  "campuswrt-read": {
+    "description": "CampusQoS anonymous status",
+    "read": { "ubus": { "luci.campusqos": [ "summary_v2" ] } }
+  },
+  "campuswrt-operate": {
+    "description": "CampusQoS typed controls",
+    "read": { "ubus": { "luci.campusqos": [ "summary_v2" ] } },
+    "write": { "ubus": { "luci.campusqos": [ "set_client", "set_client_priority", "apply_caps", "reload" ] } }
+  },
+  "campuswrt-diagnose": {
+    "description": "Run a bounded CampusQoS speed test",
+    "write": { "ubus": { "luci.campusqos": [ "speedtest" ] } }
   }
 }

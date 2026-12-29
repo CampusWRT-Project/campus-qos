@@ -16,6 +16,11 @@ const rpc = {
         Object.fromEntries(params.map((name, i) => [name, values[i]]))));
   },
 };
+const acl = JSON.parse(readFileSync(path.join(root, 'root/usr/share/rpcd/acl.d/luci-app-campus-qos.json')));
+for (const role of Object.values(acl)) {
+  if (role.read) assert.deepEqual(role.read, {ubus: {'luci.campusqos': ['summary_v2']}});
+}
+assert.deepEqual(acl['campuswrt-diagnose'].write.ubus['luci.campusqos'], ['speedtest']);
 let prompt;
 const window = {
   confirm(message) {
@@ -25,7 +30,7 @@ const window = {
 };
 const api = new Function('rpc', 'window', '_',
     ui.split('return view.extend(')[0] +
-    'return { applyCaps, confirmUpload, canonicalHost, validateReflectors };')(rpc, window, s => s);
+    'return { applyCaps, confirmUpload, canonicalHost, validateReflectors, validatePorts, validateRate, fmtRate, fmtBytes };')(rpc, window, s => s);
 assert.equal(api.canonicalHost('192.0.2.1'), true);
 for (const ip of ['192.0.2.1/32', '192.0.2.1/24', '192.0.2.1/255.255.255.255',
   '192.0.02.1', '::1', '00:11:22:33:44:55', '0.0.0.256', '1.2.3.4\n']) {
@@ -36,13 +41,23 @@ assert.notEqual(api.validateReflectors('main', '1.1.1.1,'), true);
 const hosts = Array.from({ length: 17 }, (_, i) => '192.0.2.' + i);
 assert.notEqual(api.validateReflectors('main', hosts.join(',')), true);
 assert.equal(api.validateReflectors('main', hosts.slice(0, 16).concat(hosts[0]).join(',')), true);
+assert.equal(api.fmtBytes('18446744073709551615'), '16777216.00 TiB');
+assert.equal(api.fmtBytes('18446744073709551616'), '—');
+assert.equal(api.fmtRate(null), '—');
+assert.equal(api.fmtRate(undefined), '—');
+assert.equal(api.fmtRate(0), '0 Kbps');
+assert.equal(api.fmtRate(1), '1 B/s');
+assert.equal(api.validatePorts('main', '1-128'), true);
+for (const bad of ['1-129', '5-1', 'tcp:65536', ',']) assert.notEqual(api.validatePorts('main', bad), true);
+for (const good of ['0', '12.350', '0.000008']) assert.equal(api.validateRate('main', good), true);
+for (const bad of ['0.000001', '1e6', '0.000009', 'NaN']) assert.notEqual(api.validateRate('main', bad), true);
+console.log('ACL read-only summary_v2, rates, canonical ports, null vs genuine idle PASS');
 for (const lines of [1, 2, 3]) {
   for (const sync of [0, 1]) {
     const state = { lines, sync, ul: '12', autorate: 0 };
     assert.equal(api.confirmUpload(state, 1 - sync, 12), false);
-    const before = sync ? 12 * lines : 12;
-    const after = sync ? 12 : 12 * lines;
-    assert.ok(prompt.includes(before + ' Mbps 变为 ' + after + ' Mbps'));
+    assert.ok(prompt.includes('12 Mbps 变为 12 Mbps'));
+    assert.ok(!prompt.includes('36 Mbps'));
     assert.equal(api.confirmUpload(state, sync, 12), true);
     assert.equal(api.confirmUpload({ ...state, ul: '0' }, 1 - sync, 0), true);
   }
@@ -64,7 +79,7 @@ console.log('LuCI JSON', JSON.stringify(payloads));
 const fixture = readFileSync(path.join(__dirname, 'rpc.uc'), 'utf8');
 const [setup, checks] = fixture.split('// RPC UNDER TEST');
 const source = backend
-    .replace("import { readfile, popen, access, stat } from 'fs';", "import { popen } from 'fs';")
+    .replace("import { readfile, popen, access, stat, open } from 'fs';", "import { popen } from 'fs';")
     .replace("import { cursor } from 'uci';", setup)
     .replace("return { 'luci.campusqos': methods };", 'const payloads = ' + JSON.stringify(payloads) + ';\n' + checks);
 const result = spawnSync('ucode', ['-'], { input: source, encoding: 'utf8' });
@@ -72,6 +87,9 @@ if (result.error) throw result.error;
 process.stdout.write(result.stdout);
 process.stderr.write(result.stderr);
 assert.equal(result.status, 0);
+const summary = result.stdout.split('\n').find(line => line.startsWith('summary_v2 {'));
+assert.ok(summary, 'expected the live summary_v2 response');
+assert.equal(JSON.parse(summary.slice('summary_v2 '.length)).schema_version, 2);
 assert.match(result.stdout, /rpc tests PASS/);
 
 // Exercise the actual modal's apply button as well as its data helpers.

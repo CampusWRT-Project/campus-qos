@@ -2,16 +2,18 @@
 //! parsed (including strings and nested containers), never searched as text.
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+mod reader;
+pub use reader::Reader;
 
 const LIMIT: usize = 64 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(15);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MwanSnapshot {
+    pub epoch: Option<Epoch>,
+    pub capacity: Option<(u64, u64)>,
+    pub reason: &'static str,
     pub mode: &'static str,
     pub healthy_wans: u32,
     pub effective_healthy_wans: u32,
@@ -20,6 +22,17 @@ pub struct MwanSnapshot {
     // Include down links for topology safety: a shared shaper must cover failover.
     pub devices: Vec<String>,
     pub healthy_devices: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Epoch {
+    pub instance: String,
+    pub generation: u32,
+    pub topology: u32,
+    pub membership: String,
+    pub sampled: u64,
+    pub deadline: u64,
+    pub gap: bool,
 }
 
 pub fn valid_dev(dev: &str) -> bool {
@@ -49,23 +62,6 @@ impl Paths {
 }
 
 impl MwanSnapshot {
-    pub fn read(path: &Path) -> Option<Self> {
-        let file = File::open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > LIMIT as u64 {
-            return None;
-        }
-        let modified = metadata.modified().ok()?;
-        let now = SystemTime::now();
-        let age = now.duration_since(modified).ok()?;
-        if age > MAX_AGE {
-            return None;
-        }
-        let mut raw = String::with_capacity(metadata.len() as usize);
-        file.take(LIMIT as u64 + 1).read_to_string(&mut raw).ok()?;
-        Self::parse(&raw, now.duration_since(UNIX_EPOCH).ok()?.as_secs(), age)
-    }
-
     pub fn parse(raw: &str, now: u64, mtime_age: Duration) -> Option<Self> {
         if raw.len() > LIMIT || mtime_age > MAX_AGE {
             return None;
@@ -162,6 +158,9 @@ impl MwanSnapshot {
         healthy_devices.sort_unstable();
         healthy_devices.dedup();
         Some(Self {
+            epoch: None,
+            capacity: None,
+            reason: "legacy",
             mode: mode?,
             healthy_wans: healthy? as u32,
             configured_wans: count as u32,
@@ -305,7 +304,7 @@ impl<'a> Json<'a> {
         }
     }
     fn skip(&mut self, depth: u8) -> Option<()> {
-        if depth >= 16 {
+        if depth > 8 {
             return None;
         }
         match self.ws().as_bytes().first()? {

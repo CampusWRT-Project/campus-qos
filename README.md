@@ -18,16 +18,27 @@ With AutoRate off, a zero cap in both directions leaves global shaping disabled.
 * A CPU must observe at least 20 qualifying packets in one second to activate
   the three-second gaming window.
   The default bandwidth reserve is 15%.
-* In weighted CampusMWAN mode, enter per-line rates.
-  AutoRate takes precedence over MWAN scaling when enabled.
-* On supported Qualcomm devices, the NSS backend shapes WAN uploads.
-  Offloaded traffic contributes to aggregate statistics, but per-client
-  counters can miss packets that bypass the LAN classifier.
+* MWAN sync defaults to enabled. A verified v2 snapshot supplies directional
+  capacity. Weighted mode caps the sum of distinct mature paths at each
+  group's ceiling. Single-active mode uses the selected path. Configured
+  rates are the fallback when capacity is unknown. Zero remains unlimited.
+* AutoRate requires verified handling and two complete intervals after a
+  baseline. Missing or unqualified offload counters pause adaptation.
+  Device counters can include local traffic. Client totals cover LAN TC only.
+* NSS upload requests below 1,000 kbit/s are unsupported. The v2 classifiers
+  can floor ordinary traffic at 125,000 B/s during the game reserve window.
+  Guard upload media classification and native IPv6 host caps are unsupported.
 
-Reload the policy with `/etc/init.d/campusqos reload`.
-A device change requires a restart.
-For other changes the service sends SIGHUP, which the daemon checks every 250 ms.
-Check `logread -e qos-core` for apply failures and `/tmp/campus-qos/qos_stats.json` for current telemetry.
+Validate a rendered policy with `qos-core --check-policy PATH`. Rates must
+convert to whole bytes per second. Reload with `/etc/init.d/campusqos reload`.
+The daemon checks both hooks every second and retries pending reloads when
+links and memory recover. A device change requires a restart.
+
+Check `logread -e qos-core` and the root-private files in `/tmp/campus-qos`.
+The v1 receipt identifies the verified operation independently of v2
+`qos_stats.json`. `obligations.json` declares the required CPU work for
+Guard. A null rate indicates a gap. A verified idle sample reports zero.
+`summary_v2` exposes anonymous counts and state for read-only accounts.
 
 ## Build on Linux
 

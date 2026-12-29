@@ -1,1 +1,15 @@
+.gitattributes text eol=lf
 *.init text eol=lf
+openwrt/**/*.json text eol=lf
+openwrt/**/*.config text eol=lf
+openwrt/**/*.js text eol=lf
+openwrt/**/ucode/* text eol=lf
+tests/*.sh text eol=lf
+tests/*.uc text eol=lf
+tests/*.cjs text eol=lf
+tests/*.py text eol=lf
+.github/workflows/*.yml text eol=lf
+qos-core/**/*.rs text eol=lf
+qos-core/Cargo.toml text eol=lf
+Cargo.lock text eol=lf
+README.md text eol=lf

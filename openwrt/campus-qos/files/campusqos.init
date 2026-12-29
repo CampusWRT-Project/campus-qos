@@ -1,6 +1,7 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: MIT
 
+umask 077
 USE_PROCD=1
 START=96
 STOP=11
@@ -81,15 +82,12 @@ _prepare_qos_dir() {
 	}
 }
 
-_sanitize_uint() {
+_policy_flag() {
 	case "$1" in
-		""|*[!0-9]*) printf '0' ;;
-		*) printf '%s' "$1" ;;
+		1|true|yes|on|enabled) printf 1 ;;
+		0|false|no|off|disabled) printf 0 ;;
+		*) return 1 ;;
 	esac
-}
-
-_sanitize_line() {
-	printf '%s' "$1" | tr -d '\r\n'
 }
 
 _qos_bridger_sync() {
@@ -122,18 +120,26 @@ _qos_bridger_sync() {
 _write_client_rule() {
 	local cfg="$1"
 	local en ip dl ul prio
-	config_get_bool en "$cfg" enabled 1
-	[ "$en" = "1" ] || return 0
+	config_get en "$cfg" enabled 1
+	en="$(_policy_flag "$en")" || { QOS_WRITE_FAILED=1; return; }
 	config_get ip "$cfg" ip ""
 	config_get dl "$cfg" dl_kbps 0
 	config_get ul "$cfg" ul_kbps 0
 	config_get prio "$cfg" priority "normal"
-	_is_valid_ipv4 "$ip" || return 0
-	dl="$(_sanitize_uint "$dl")"
-	ul="$(_sanitize_uint "$ul")"
+	_is_valid_ipv4 "$ip" || { QOS_WRITE_FAILED=1; return; }
+	case " $QOS_CLIENT_IPS " in
+		*" $ip "*) QOS_WRITE_FAILED=1; return ;;
+	esac
+	QOS_CLIENT_IPS="$QOS_CLIENT_IPS $ip"
+	QOS_CLIENT_COUNT=$((QOS_CLIENT_COUNT + 1))
+	[ "$QOS_CLIENT_COUNT" -le 256 ] || { QOS_WRITE_FAILED=1; return; }
+	[ "$en" = "1" ] || return 0
+	case "$dl:$ul" in
+		*[!0-9:]*|:*|*:) QOS_WRITE_FAILED=1; return ;;
+	esac
 	case "$prio" in
 		normal|gaming|bulk) ;;
-		*) prio="normal" ;;
+		*) QOS_WRITE_FAILED=1; return ;;
 	esac
 	if [ "$dl" -gt 0 ] || [ "$ul" -gt 0 ] || [ "$prio" != "normal" ]; then
 		QOS_HAS_CLIENT_SHAPING=1
@@ -180,23 +186,30 @@ _load_reflectors() {
 
 qos_generate_policy() {
 	local iface="$1"
-	local QOS_POLICY_TMP QOS_WRITE_FAILED=0 QOS_HAS_CLIENT_SHAPING=0
+	local QOS_POLICY_TMP QOS_WRITE_FAILED=0 QOS_HAS_CLIENT_SHAPING=0 QOS_CLIENT_COUNT=0 QOS_CLIENT_IPS=""
 	local enabled dl_mbps ul_mbps mwan_sync mwan_flow_cap nss_qdisc game_prio game_reserve burst_ms ecn game_ports
 	local autorate dl_min dl_max ul_min ul_max rtt_thresh reflectors
 	local lan_ip lan_mask
 
-	config_get_bool enabled main enabled 1
+	config_get enabled main enabled 1
+	enabled="$(_policy_flag "$enabled")" || return 1
 	config_get dl_mbps main dl_mbps "0"
 	config_get ul_mbps main ul_mbps "0"
-	config_get_bool mwan_sync main mwan_sync 0
-	config_get_bool mwan_flow_cap main mwan_flow_cap 1
-	config_get_bool nss_qdisc main nss_qdisc 1
-	config_get_bool game_prio main game_prio 1
+	config_get mwan_sync main mwan_sync 1
+	mwan_sync="$(_policy_flag "$mwan_sync")" || return 1
+	config_get mwan_flow_cap main mwan_flow_cap 1
+	mwan_flow_cap="$(_policy_flag "$mwan_flow_cap")" || return 1
+	config_get nss_qdisc main nss_qdisc 1
+	nss_qdisc="$(_policy_flag "$nss_qdisc")" || return 1
+	config_get game_prio main game_prio 1
+	game_prio="$(_policy_flag "$game_prio")" || return 1
 	config_get game_reserve main game_reserve_pct 15
 	config_get burst_ms main burst_ms 30
-	config_get_bool ecn main ecn 1
+	config_get ecn main ecn 1
+	ecn="$(_policy_flag "$ecn")" || return 1
 	config_get game_ports main game_ports ""
-	config_get_bool autorate main autorate 0
+	config_get autorate main autorate 0
+	autorate="$(_policy_flag "$autorate")" || return 1
 	config_get dl_min main dl_min_mbps "20"
 	config_get dl_max main dl_max_mbps "500"
 	config_get ul_min main ul_min_mbps "10"
@@ -205,45 +218,51 @@ qos_generate_policy() {
 	_load_reflectors || return 1
 
 	network_flush_cache
-	network_get_ipaddr lan_ip lan
-	[ -n "$lan_ip" ] || lan_ip="$(uci -q get network.lan.ipaddr | cut -d/ -f1)"
-	[ -n "$lan_ip" ] || lan_ip="192.168.100.1"
-	lan_mask="$(uci -q get network.lan.netmask || true)"
-	if [ -z "$lan_mask" ]; then
-		local lan_subnet="" prefix=""
-		network_get_subnet lan_subnet lan
-		prefix="${lan_subnet#*/}"
-		lan_mask="$(_prefix_to_mask "$prefix" 2>/dev/null || echo "255.255.255.0")"
-	fi
+	local device subnet prefix identity item
+	network_get_device device lan && [ "$device" = "$iface" ] || return 1
+	network_get_ipaddrs lan_ip lan && _is_valid_ipv4 "$lan_ip" || return 1
+	network_get_subnet subnet lan || return 1
+	prefix="${subnet#*/}"
+	lan_mask="$(_prefix_to_mask "$prefix")" || return 1
+	for item in "$dl_mbps" "$ul_mbps" "$game_reserve" "$burst_ms" "$game_ports" \
+		"$dl_min" "$dl_max" "$ul_min" "$ul_max" "$rtt_thresh"; do
+		case "$item" in
+			*'
+'*|*"$(printf '\r')"*) return 1 ;;
+		esac
+	done
+	# Read /tmp/campuswrt/operation.json once with the daemon's boot, type
+	# and permission checks. A standalone policy gets a fresh request_id.
+	identity="$("$QOS_BIN" --policy-identity)" || return 1
 
 	_prepare_qos_dir || return 1
 	QOS_POLICY_TMP="$(mktemp "$QOS_DIR/policy.XXXXXX")" || return 1
 	printf '%s\n' \
-		"request_id=${QOS_POLICY_TMP##*.}" \
-		"enabled=$(_sanitize_uint "$enabled")" \
-		"lan_ip=$(_sanitize_line "$lan_ip")" \
-		"lan_mask=$(_sanitize_line "$lan_mask")" \
-		"dl_mbps=$(_sanitize_line "$dl_mbps")" \
-		"ul_mbps=$(_sanitize_line "$ul_mbps")" \
-		"mwan_sync=$(_sanitize_uint "$mwan_sync")" \
-		"mwan_flow_cap=$(_sanitize_uint "$mwan_flow_cap")" \
-		"nss_qdisc=$(_sanitize_uint "$nss_qdisc")" \
-		"game_prio=$(_sanitize_uint "$game_prio")" \
-		"game_reserve_pct=$(_sanitize_uint "$game_reserve")" \
-		"burst_ms=$(_sanitize_uint "$burst_ms")" \
-		"ecn=$(_sanitize_uint "$ecn")" \
-		"game_ports=$(_sanitize_line "$game_ports")" \
-		"autorate=$(_sanitize_uint "$autorate")" \
-		"dl_min_mbps=$(_sanitize_line "$dl_min")" \
-		"dl_max_mbps=$(_sanitize_line "$dl_max")" \
-		"ul_min_mbps=$(_sanitize_line "$ul_min")" \
-		"ul_max_mbps=$(_sanitize_line "$ul_max")" \
-		"rtt_thresh_ms=$(_sanitize_line "$rtt_thresh")" > "$QOS_POLICY_TMP" || QOS_WRITE_FAILED=1
+		"$identity" \
+		"enabled=$enabled" \
+		"lan_ip=$lan_ip" \
+		"lan_mask=$lan_mask" \
+		"dl_mbps=$dl_mbps" \
+		"ul_mbps=$ul_mbps" \
+		"mwan_sync=$mwan_sync" \
+		"mwan_flow_cap=$mwan_flow_cap" \
+		"nss_qdisc=$nss_qdisc" \
+		"game_prio=$game_prio" \
+		"game_reserve_pct=$game_reserve" \
+		"burst_ms=$burst_ms" \
+		"ecn=$ecn" \
+		"game_ports=$game_ports" \
+		"autorate=$autorate" \
+		"dl_min_mbps=$dl_min" \
+		"dl_max_mbps=$dl_max" \
+		"ul_min_mbps=$ul_min" \
+		"ul_max_mbps=$ul_max" \
+		"rtt_thresh_ms=$rtt_thresh" > "$QOS_POLICY_TMP" || QOS_WRITE_FAILED=1
 	if [ -n "$reflectors" ]; then
 		printf 'reflectors=%s\n' "$reflectors" >> "$QOS_POLICY_TMP" || QOS_WRITE_FAILED=1
 	fi
 	config_foreach _write_client_rule client
-	if [ "$QOS_WRITE_FAILED" != 0 ] || ! mv -f "$QOS_POLICY_TMP" "$QOS_POLICY"; then
+	if [ "$QOS_WRITE_FAILED" != 0 ] || ! "$QOS_BIN" --check-policy "$QOS_POLICY_TMP" || ! mv -f "$QOS_POLICY_TMP" "$QOS_POLICY"; then
 		rm -f "$QOS_POLICY_TMP"
 		return 1
 	fi
@@ -251,18 +270,19 @@ qos_generate_policy() {
 	local shaping_active=0
 	if [ "$QOS_HAS_CLIENT_SHAPING" = "1" ] || [ "$autorate" = "1" ]; then
 		shaping_active=1
-	elif [ "${dl_mbps:-0}" != "0" ] && [ "${dl_mbps:-0}" != "0.0" ]; then
-		shaping_active=1
-	elif [ "${ul_mbps:-0}" != "0" ] && [ "${ul_mbps:-0}" != "0.0" ]; then
-		shaping_active=1
+	else
+		case "$dl_mbps$ul_mbps" in *[1-9]*) shaping_active=1 ;; esac
 	fi
-	_qos_bridger_sync "$iface" "$shaping_active"
+	QOS_SHAPING="$shaping_active"
+	# The header ends with reload_id for a managed request, request_id otherwise.
+	QOS_EXPECTED="${identity##*=}"
 }
 
 start_service() {
 	config_load campusqos || return 1
 	local enabled iface ifindex
-	config_get_bool enabled main enabled 1
+	config_get enabled main enabled 1
+	enabled="$(_policy_flag "$enabled")" || return 1
 	[ "$enabled" = "1" ] || return 0
 	[ -x "$QOS_BIN" ] && [ -s "$QOS_EBPF" ] || return 1
 
@@ -270,8 +290,6 @@ start_service() {
 	iface="$(_sanitize_iface "$iface")" || return 1
 	ifindex="$(cat "/sys/class/net/$iface/ifindex")" || return 1
 	qos_generate_policy "$iface" || return 1
-	printf '%s\n' "$ifindex" > "$QOS_DIR/active_ifindex" || return 1
-	printf '%s\n' "$iface" > "${QOS_DIR}/active_iface" || return 1
 
 	procd_open_instance "qos"
 	procd_set_param command "$QOS_BIN" \
@@ -285,6 +303,8 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+	# procd starts the instance after this handler returns.
+	( _wait_for_policy "$QOS_EXPECTED" && _qos_bridger_sync "$iface" "$QOS_SHAPING" ) </dev/null >/dev/null 2>&1 &
 }
 
 service_stopped() {
@@ -299,30 +319,17 @@ service_stopped() {
 			n=$((n + 10))
 		fi
 	done
-	local iface dev qout
+	local iface
 	iface="$(cat "$QOS_DIR/active_iface" 2>/dev/null)"
 	if iface="$(_sanitize_iface "$iface")"; then
 		_qos_bridger_sync "$iface" 0 || logger -t campusqos 'bridger cleanup failed'
 	fi
 
-	# After SIGKILL, use only the last recorded shaper and verify both handles.
-	# An nft table by itself cannot identify the owner of a root qdisc.
+	# With no scoped Guard drain evidence a stale hardware tree is uncertain.
+	# Do not recycle its tags or delete a root based on stale statistics.
 	if nft list table inet campusqos_nss >/dev/null 2>&1; then
 		nft delete table inet campusqos_nss || return 1
-		if [ -w /sys/kernel/debug/ecm/ecm_db/defunct_all ]; then
-			printf '1\n' > /sys/kernel/debug/ecm/ecm_db/defunct_all ||
-				logger -t campusqos 'ECM flow invalidation failed'
-		fi
-		dev="$(jsonfilter -i "$QOS_STATS" -e '@.nss_offload.shaper_dev' 2>/dev/null)"
-		if dev="$(_sanitize_iface "$dev")" && qout="$(tc qdisc show dev "$dev")"; then
-			case "$qout" in
-				*'qdisc nssprio 1: root '*|*'qdisc nsstbl 1: root '*)
-					case "$qout" in
-						*'qdisc nssfq_codel 10: '*) tc qdisc del dev "$dev" root handle 1: || return 1 ;;
-					esac
-					;;
-			esac
-		fi
+		logger -t campusqos 'NSS cleanup requires scoped tag retirement'
 	fi
 	rm -f "$QOS_DIR/active_iface" "$QOS_DIR/active_ifindex" "$QOS_STATS"
 }
@@ -330,14 +337,15 @@ service_stopped() {
 # A sent signal alone proves nothing. Match this exact policy file to an
 # atomic, healthy publication, including across a procd process restart.
 _wait_for_policy() {
-	local expected="$1" n=0 status
+	# Cold attachment can take longer than a map reload. Check at the
+	# deadline too, so the last interval is not a blind wait.
+	local expected="$1" remaining="${2:-10}"
 	[ -n "$expected" ] || return 1
-	while [ "$n" -lt 5 ]; do
-		status="$(jsonfilter -i "$QOS_STATS" -e '@.accepted_request' -e '@.degraded' 2>/dev/null)"
-		[ "$status" = "$expected
-false" ] && return 0
+	while :; do
+		"$QOS_BIN" --check-receipt "$QOS_POLICY" "$expected" && return 0
+		[ "$remaining" -gt 0 ] || break
 		sleep 1
-		n=$((n + 1))
+		remaining=$((remaining - 1))
 	done
 	logger -t campusqos "policy $expected was not acknowledged"
 	return 1
@@ -345,8 +353,9 @@ false" ] && return 0
 
 reload_service() {
 	config_load campusqos || return 1
-	local enabled iface prev_iface ifindex prev_index expected reflectors
-	config_get_bool enabled main enabled 1
+	local enabled iface prev_iface ifindex prev_index
+	config_get enabled main enabled 1
+	enabled="$(_policy_flag "$enabled")" || return 1
 	if [ "$enabled" != "1" ]; then
 		stop || return 1
 		! procd_running campusqos qos && return 0
@@ -361,19 +370,19 @@ reload_service() {
 	if procd_running campusqos qos; then
 		if [ "$prev_iface" = "$iface" ] && [ "$prev_index" = "$ifindex" ]; then
 			qos_generate_policy "$iface" || return 1
-			expected="$(sed -n 's/^request_id=//p' "$QOS_POLICY")"
 			if procd_send_signal campusqos qos HUP; then
-				_wait_for_policy "$expected"
+				_wait_for_policy "$QOS_EXPECTED" 5 || return 1
+				_qos_bridger_sync "$iface" "$QOS_SHAPING"
 				return $?
 			fi
 		fi
-		# A bad list must not tear down the last accepted policy.
-		_load_reflectors || return 1
+		# Validate the entire plan before stopping a working instance.
+		qos_generate_policy "$iface" || return 1
 		restart || return 1
 	else
 		start || return 1
 	fi
-	_wait_for_policy "$(sed -n 's/^request_id=//p' "$QOS_POLICY")"
+	_wait_for_policy "$(sed -n 's/^request_id=//p;s/^reload_id=//p' "$QOS_POLICY" | tail -n 1)"
 }
 
 service_triggers() {

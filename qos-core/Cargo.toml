@@ -7,3 +7,5 @@ edition = "2021"
 aya = "0.13"
 libc = "0.2"
 qos-common = { path = "../qos-common", features = ["user"] }
+serde_json = "1"
+sha2 = "0.10"

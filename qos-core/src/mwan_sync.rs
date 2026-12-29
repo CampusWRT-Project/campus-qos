@@ -3,8 +3,6 @@ use std::path::PathBuf;
 
 pub const DEFAULT_MWAN_STATS_PATH: &str = "/tmp/campus-mwan/mwan_stats.json";
 
-const MAX_SCALE_WANS: u32 = 24;
-
 #[derive(Clone, Debug)]
 pub struct MwanSyncConfig {
     pub enabled: bool,
@@ -15,7 +13,7 @@ pub struct MwanSyncConfig {
 impl Default for MwanSyncConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             flow_cap_enabled: true,
             stats_path: PathBuf::from(DEFAULT_MWAN_STATS_PATH),
         }
@@ -82,24 +80,19 @@ pub fn compute_mwan_sync(
     snap.effective_configured_wans = parsed.effective_configured_wans;
     snap.configured_wans = parsed.configured_wans;
 
-    // Only `weighted` mode aggregates bandwidth across multiple WANs simultaneously;
-    // `failover` and `lowest_rtt` carry active traffic on 1 WAN at a time.
-    let agg_wans = if parsed.mode == "weighted" && parsed.effective_healthy_wans >= 1 {
-        parsed.effective_healthy_wans.min(MAX_SCALE_WANS)
-    } else {
-        1
-    };
-
     if cfg.enabled && source == RateSource::Policy {
-        snap.scale_factor = agg_wans;
-        snap.scaled_dl_bps = base_dl_bps.saturating_mul(agg_wans as u64);
-        snap.scaled_ul_bps = base_ul_bps.saturating_mul(agg_wans as u64);
-        if cfg.flow_cap_enabled && agg_wans >= 2 {
-            snap.flow_dl_bps = base_dl_bps;
-            snap.flow_ul_bps = base_ul_bps;
+        if let Some((dl, ul)) = parsed.capacity {
+            snap.scaled_dl_bps = if base_dl_bps == 0 { 0 } else { dl };
+            snap.scaled_ul_bps = if base_ul_bps == 0 { 0 } else { ul };
+            if cfg.flow_cap_enabled
+                && parsed.mode == "weighted"
+                && parsed.effective_healthy_wans >= 2
+            {
+                snap.flow_dl_bps = base_dl_bps.min(dl);
+                snap.flow_ul_bps = base_ul_bps.min(ul);
+            }
         }
     }
-
     snap
 }
 
@@ -148,11 +141,11 @@ mod tests {
                     snap.effective_healthy_wans,
                     snap.scale_factor
                 ),
-                (2, factor, factor)
+                (2, factor, 1)
             );
             assert_eq!(
                 (snap.scaled_dl_bps, snap.scaled_ul_bps),
-                (5_750_000 * u64::from(factor), 2_250_000 * u64::from(factor))
+                (5_750_000, 2_250_000)
             );
             println!(
                 "{label}: effective={factor} dl={} ul={} B/s",
@@ -164,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn scales_bandwidth_and_sets_single_line_flow_cap_for_weighted_multiwan() {
+    fn legacy_weighted_is_display_only() {
         let cfg = MwanSyncConfig {
             enabled: true,
             flow_cap_enabled: true,
@@ -184,11 +177,11 @@ mod tests {
         assert!(snap.detected);
         assert_eq!(snap.mode, "weighted");
         assert_eq!(snap.healthy_wans, 3);
-        assert_eq!(snap.scale_factor, 3);
-        assert_eq!(snap.scaled_dl_bps, base_dl * 3);
-        assert_eq!(snap.scaled_ul_bps, base_ul * 3);
-        assert_eq!(snap.flow_dl_bps, base_dl);
-        assert_eq!(snap.flow_ul_bps, base_ul);
+        assert_eq!(snap.scale_factor, 1);
+        assert_eq!(snap.scaled_dl_bps, base_dl);
+        assert_eq!(snap.scaled_ul_bps, base_ul);
+        assert_eq!(snap.flow_dl_bps, 0);
+        assert_eq!(snap.flow_ul_bps, 0);
     }
 
     #[test]

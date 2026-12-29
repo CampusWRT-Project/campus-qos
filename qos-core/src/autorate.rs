@@ -137,6 +137,7 @@ const WINDOW: u64 = 20;
 #[derive(Default)]
 struct ProbeState {
     idle_since: Option<u64>,
+    load_unknown: bool,
     sequence: u64,
     failures: HashMap<Ipv4Addr, u64>,
     last_success: HashMap<Ipv4Addr, (u64, Instant)>,
@@ -149,6 +150,7 @@ struct ProbeState {
 
 impl ProbeState {
     fn set_load(&mut self, load: Load) {
+        self.load_unknown = matches!(load, Load::Unknown);
         if load == Load::Idle {
             self.idle_since.get_or_insert(self.sequence);
         } else {
@@ -185,6 +187,12 @@ impl ProbeState {
 
             // Track baseline RTT per reflector so failing over to a farther reflector
             // never triggers a false bufferbloat backoff.
+            if self.load_unknown {
+                if let Some((base, _)) = self.baseline_and_previous.get(&reflector) {
+                    self.recent_rtts.push_back((rtt, *base, reflector, now));
+                }
+                return;
+            }
             let (base, prev) = self
                 .baseline_and_previous
                 .entry(reflector)

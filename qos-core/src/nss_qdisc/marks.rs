@@ -219,14 +219,6 @@ pub(super) fn render_hw_prio_ruleset(m: &HwPriorityMarks) -> String {
     s
 }
 
-pub(super) fn drop_hw_nft_table() {
-    let _ = Command::new("nft")
-        .args(["delete", "table", "inet", HW_NFT_TABLE])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 pub(super) fn apply_nft_ruleset(ruleset: &str) -> bool {
     let Ok(mut child) = Command::new("nft")
         .args(["-f", "-"])
@@ -245,16 +237,26 @@ pub(super) fn apply_nft_ruleset(ruleset: &str) -> bool {
     child.wait().is_ok_and(|st| st.success()) && written
 }
 
-pub(super) fn drop_nft_table() {
+pub(super) fn drop_nft_table() -> bool {
+    drop_table(NFT_TABLE)
+}
+
+pub(super) fn drop_hw_nft_table() -> bool {
+    drop_table(HW_NFT_TABLE)
+}
+
+fn drop_table(table: &str) -> bool {
     if !Command::new("nft")
-        .args(["delete", "table", "inet", NFT_TABLE])
+        .args(["delete", "table", "inet", table])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|st| st.success())
     {
-        eprintln!("[qos-core] failed to remove nft table {NFT_TABLE}");
+        eprintln!("[qos-core] failed to remove nft table {table}");
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -302,6 +304,8 @@ mod tests {
             .unwrap();
         let pos_game = nft.find("meta priority set 0:9").unwrap();
         assert!(pos_media < pos_game);
+        assert!(!nft.contains("mark set"));
+        assert!(!nft.contains("ct mark"));
         assert!(!nft.contains("tcp flags & (ack"));
         assert!(!nft.contains(", 22000"));
         assert!(nft.contains(", 31000"));

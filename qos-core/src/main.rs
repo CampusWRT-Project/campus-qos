@@ -1,3 +1,6 @@
+mod runtime;
+use runtime::{pressure, records};
+use stats_export::{apply, measurement};
 mod autorate;
 mod ebpf_loader;
 mod mwan_snapshot;
@@ -13,13 +16,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::apply::{Operation, Outcome};
 use crate::autorate::{AutoRateController, LatencyProber};
 use crate::ebpf_loader::QosEbpfEngine;
-use crate::mwan_snapshot::MwanSnapshot;
+use crate::measurement::{Input, Meter, Sample};
+use crate::mwan_snapshot::Reader;
 use crate::mwan_sync::{compute_mwan_sync, RateSource};
 use crate::nss_qdisc::{NssQdiscManager, SyncReason};
 use crate::policy::load_policy_file;
-use crate::stats_export::{write_atomic, RateTracker, Telemetry};
+use crate::stats_export::{Publication, RateTracker, Telemetry};
 use crate::sys_tuner::AdaptiveTuner;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -31,76 +36,6 @@ extern "C" fn handle_shutdown(_sig: libc::c_int) {
 
 extern "C" fn handle_reload(_sig: libc::c_int) {
     RELOAD.store(true, Ordering::SeqCst);
-}
-
-struct CliArgs {
-    ebpf_obj: PathBuf,
-    iface: String,
-    policy_path: PathBuf,
-    stats_file: Option<PathBuf>,
-    stats_interval_ms: u64,
-    enable_tuner: bool,
-}
-
-fn parse_args() -> CliArgs {
-    let mut cfg = CliArgs {
-        ebpf_obj: PathBuf::from("/usr/lib/campus-qos/qos-ebpf"),
-        iface: "br-lan".to_string(),
-        policy_path: PathBuf::from("/tmp/campus-qos/policy.conf"),
-        stats_file: Some(PathBuf::from("/tmp/campus-qos/qos_stats.json")),
-        stats_interval_ms: 1000,
-        enable_tuner: true,
-    };
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--ebpf" if i + 1 < args.len() => {
-                cfg.ebpf_obj = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--iface" if i + 1 < args.len() => {
-                cfg.iface = args[i + 1].clone();
-                i += 2;
-            }
-            "--policy" if i + 1 < args.len() => {
-                cfg.policy_path = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--stats-file" if i + 1 < args.len() => {
-                cfg.stats_file = if args[i + 1].is_empty() || args[i + 1] == "none" {
-                    None
-                } else {
-                    Some(PathBuf::from(&args[i + 1]))
-                };
-                i += 2;
-            }
-            "--stats-interval-ms" if i + 1 < args.len() => {
-                cfg.stats_interval_ms =
-                    args[i + 1].parse::<u64>().unwrap_or(1000).clamp(250, 10000);
-                i += 2;
-            }
-            "--no-tuner" => {
-                cfg.enable_tuner = false;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                eprintln!(
-                    "qos-core: Rust + Aya eBPF QoS and AutoRate\n\
-                     Options:\n\
-                       --ebpf <PATH>              Path to compiled qos-ebpf ELF\n\
-                       --iface <IFACE>            LAN bridge interface (default: br-lan)\n\
-                       --policy <PATH>            Policy file path, hot-reloaded on SIGHUP\n\
-                       --stats-file <PATH|none>   Atomic JSON telemetry path in tmpfs\n\
-                       --stats-interval-ms <MS>   Telemetry interval in ms (default: 1000)\n\
-                       --no-tuner                 Skip adaptive kernel tuning"
-                );
-                std::process::exit(0);
-            }
-            _ => i += 1,
-        }
-    }
-    cfg
 }
 
 fn due(now: Duration, next: &mut Duration, period: Duration) -> bool {
@@ -115,6 +50,30 @@ fn due(now: Duration, next: &mut Duration, period: Duration) -> bool {
 }
 
 fn main() {
+    let action = env::args().nth(1);
+    if action.as_deref() == Some("--policy-identity") {
+        match apply::policy_identity() {
+            Ok(identity) => println!("{identity}"),
+            Err(e) => {
+                eprintln!("[qos-core] operation identity: {e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if let Some(check @ ("--check-policy" | "--check-receipt")) = action.as_deref() {
+        let path = env::args_os().nth(2).unwrap_or_default();
+        let policy = load_policy_file(PathBuf::from(path).as_path()).unwrap_or_else(|e| {
+            eprintln!("[qos-core] rejected: {e}");
+            std::process::exit(1);
+        });
+        if check == "--check-receipt"
+            && !apply::acknowledged(&policy, &env::args().nth(3).unwrap_or_default())
+        {
+            std::process::exit(1);
+        }
+        return;
+    }
     for (sig, handler) in [
         (libc::SIGINT, handle_shutdown as extern "C" fn(libc::c_int)),
         (libc::SIGTERM, handle_shutdown),
@@ -132,7 +91,7 @@ fn main() {
         }
     }
 
-    let cli = parse_args();
+    let cli = runtime::cli::parse_args();
     let started = Instant::now();
 
     let mut cur_policy = load_policy_file(&cli.policy_path).unwrap_or_else(|e| {
@@ -143,7 +102,17 @@ fn main() {
     let mut base_ul_bps = cur_policy.global.ul_rate_bps;
 
     let mut autorate = AutoRateController::new(cur_policy.autorate.clone());
-    let mut publication = MwanSnapshot::read(&cur_policy.mwan_sync.stats_path);
+    let mut operation = Operation::start(&cur_policy).unwrap_or_else(|e| {
+        eprintln!("[qos-core] operation identity: {e}");
+        std::process::exit(1)
+    });
+    let mut pressure = pressure::Pressure::default();
+    let mut reader = Reader::default();
+    let mut publication = reader.read(
+        &cur_policy.mwan_sync.stats_path,
+        &operation.boot,
+        records::now_ms(),
+    );
     let mut active_flow_cap = (0u64, 0u64);
     if cur_policy.autorate.enabled {
         let ar_st = autorate.status();
@@ -162,6 +131,17 @@ fn main() {
         active_flow_cap = (snap.flow_dl_bps, snap.flow_ul_bps);
     }
 
+    let index = ebpf_loader::lan_index(&cli.iface).unwrap_or_else(|e| {
+        eprintln!("[qos-core] LAN: {e}");
+        std::process::exit(1)
+    });
+    if let Err(e) = operation
+        .obligations(&cur_policy, active_flow_cap, index)
+        .and_then(|()| operation.receipt(Outcome::Preparing, &cur_policy, active_flow_cap))
+    {
+        eprintln!("[qos-core] prepare failed: {e}");
+        std::process::exit(1)
+    }
     let mut engine = match QosEbpfEngine::load_and_attach(
         &cli.ebpf_obj,
         &cli.iface,
@@ -186,13 +166,31 @@ fn main() {
             eng
         }
         Err(e) => {
+            if let Err(err) =
+                operation.receipt(Outcome::Failed("maps"), &cur_policy, active_flow_cap)
+            {
+                eprintln!("[qos-core] receipt: {err}");
+            }
             eprintln!("[qos-core] fatal: {e}");
             std::process::exit(1);
         }
     };
 
     let prober = LatencyProber::start(&cur_policy.autorate);
+    prober.set_load(autorate::Load::Unknown);
     let mut control = RateTracker::default();
+    let mut meter = Meter::default();
+    let mut sample = Sample::default();
+    let mut seq = 0u32;
+    let mut errors = 0u64;
+    let mut revision = 0u64;
+    let mut pending = false;
+    let mut latest = operation.desired;
+    let mut marker = 0;
+    let mut receipt_due = true;
+    let mut last_obligations = Duration::ZERO;
+    let mut obligations_valid = true;
+    let mut last_verify = Duration::ZERO;
     let mut exporter = cli.stats_file.as_ref().map(|path| {
         (
             path,
@@ -217,10 +215,30 @@ fn main() {
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let now = started.elapsed();
         let control_due = due(now, &mut next_control, Duration::from_secs(1));
-        let requested = RELOAD.swap(false, Ordering::SeqCst);
+        pending |= RELOAD.swap(false, Ordering::SeqCst);
+        if control_due {
+            pressure.sample(&operation.boot);
+        }
+        let requested = pending && control_due;
+        let old_rates = (
+            cur_policy.global.dl_rate_bps,
+            cur_policy.global.ul_rate_bps,
+            active_flow_cap,
+        );
+        let old_index = engine.ifindex();
         let export_due = exporter.is_some() && (due(now, &mut next_export, interval) || requested);
         if control_due || requested {
-            link_error = engine.reconcile_links().err();
+            link_error = match engine.reconcile_links() {
+                Ok(repaired) => {
+                    if repaired {
+                        meter = Meter::default();
+                        receipt_due = true;
+                        prober.set_load(autorate::Load::Unknown);
+                    }
+                    None
+                }
+                Err(e) => Some(e),
+            };
             if let Some(err) = &link_error {
                 eprintln!("[qos-core] LAN attachment degraded: {err}");
             }
@@ -230,26 +248,43 @@ fn main() {
                 }
             }
         }
+        if old_index != engine.ifindex() {
+            receipt_due = true;
+            sample = Sample::default();
+        }
         let mut reason = if initial {
             SyncReason::PolicyChanged
         } else {
             SyncReason::Periodic
         };
-        let reload = if requested && link_error.is_none() && !engine.needs_full_resync {
-            match load_policy_file(&cli.policy_path) {
-                Ok(policy) => Some(policy),
-                Err(e) => {
-                    eprintln!("[qos-core] hot-reload policy rejected: {e}");
-                    None
+        let mut candidate = operation.clone();
+        let mut reload = None;
+        if requested && link_error.is_none() && !engine.needs_full_resync && pressure.optional() {
+            pending = false;
+            let loaded = load_policy_file(&cli.policy_path);
+            match candidate.next(loaded.as_ref().ok(), latest) {
+                Ok(()) => {
+                    latest = candidate.desired;
+                    match loaded {
+                        Ok(p) => reload = Some(p),
+                        Err(e) => {
+                            eprintln!("[qos-core] hot-reload policy rejected: {e}");
+                            if let Err(err) = candidate.receipt(
+                                Outcome::Failed("invalid_policy"),
+                                &cur_policy,
+                                active_flow_cap,
+                            ) {
+                                eprintln!("[qos-core] receipt: {err}");
+                            }
+                        }
+                    }
                 }
+                Err(e) => eprintln!("[qos-core] operation conflict: {e}"),
             }
-        } else {
-            None
-        };
-
-        if ((control_due || export_due) && !initial) || reload.is_some() {
+        }
+        if control_due && !initial {
             let path = &reload.as_ref().unwrap_or(&cur_policy).mwan_sync.stats_path;
-            publication = MwanSnapshot::read(path);
+            publication = reader.read(path, &operation.boot, records::now_ms());
         }
         initial = false;
         if let Some(mut new_pol) = reload {
@@ -274,8 +309,32 @@ fn main() {
                 new_pol.global.ul_rate_bps = snap.scaled_ul_bps;
                 (snap.flow_dl_bps, snap.flow_ul_bps)
             };
-            match engine.apply_policy(&new_pol, new_flow_cap) {
+            let staged = candidate
+                .obligations(&new_pol, new_flow_cap, engine.ifindex())
+                .and_then(|()| candidate.receipt(Outcome::Preparing, &new_pol, new_flow_cap))
+                .map_err(|e| e.to_string())
+                .and_then(|()| engine.apply_policy(&new_pol, new_flow_cap))
+                .and_then(|()| engine.verify_links())
+                .and_then(|()| {
+                    nss_qdisc.sync(
+                        &new_pol,
+                        SyncReason::PolicyChanged,
+                        now,
+                        publication.as_ref(),
+                    );
+                    let ns = nss_qdisc.snapshot();
+                    if ns.reason != "ok" {
+                        return Err("qdisc".into());
+                    }
+                    candidate
+                        .receipt(Outcome::Applied, &new_pol, new_flow_cap)
+                        .map_err(|e| e.to_string())
+                });
+            match staged {
                 Ok(()) => {
+                    operation = candidate;
+                    receipt_due = false;
+                    last_verify = now;
                     policy_generation = policy_generation.saturating_add(1);
                     autorate = next_controller;
                     if cur_policy.autorate != new_pol.autorate {
@@ -301,7 +360,23 @@ fn main() {
                     reason = SyncReason::PolicyChanged;
                 }
                 Err(e) => {
-                    publication = MwanSnapshot::read(&cur_policy.mwan_sync.stats_path);
+                    let failed = if e == "qdisc" { "qdisc" } else { "maps" };
+                    if let Err(err) =
+                        candidate.receipt(Outcome::Failed(failed), &new_pol, new_flow_cap)
+                    {
+                        eprintln!("[qos-core] receipt: {err}");
+                    }
+                    if let Err(err) =
+                        operation.obligations(&cur_policy, active_flow_cap, engine.ifindex())
+                    {
+                        eprintln!("[qos-core] rollback obligations: {err}");
+                    }
+                    nss_qdisc.sync(
+                        &cur_policy,
+                        SyncReason::PolicyChanged,
+                        now,
+                        publication.as_ref(),
+                    );
                     eprintln!("[qos-core] hot-reload BPF apply failed: {e}");
                     if let Err(e) = engine.apply_policy(&cur_policy, active_flow_cap) {
                         eprintln!("[qos-core] BPF rollback failed: {e}");
@@ -322,7 +397,12 @@ fn main() {
                     RateSource::Policy
                 },
             );
-            if control_due && !cur_policy.autorate.enabled && !engine.needs_full_resync {
+            if control_due
+                && pressure.optional()
+                && link_error.is_none()
+                && !cur_policy.autorate.enabled
+                && !engine.needs_full_resync
+            {
                 let mut changed = false;
                 if cur_policy.global.dl_rate_bps != mwan_snap.scaled_dl_bps
                     || cur_policy.global.ul_rate_bps != mwan_snap.scaled_ul_bps
@@ -366,14 +446,96 @@ fn main() {
                 }
             }
 
+            if (control_due || reason != SyncReason::Periodic) && pressure.optional() {
+                nss_qdisc.sync(&cur_policy, reason, now, publication.as_ref());
+            }
+            let ns = nss_qdisc.snapshot();
+            if (now.saturating_sub(last_obligations) >= Duration::from_secs(5)
+                || marker != engine.ifindex())
+                && !engine.needs_full_resync
+            {
+                if let Err(err) =
+                    operation.obligations(&cur_policy, active_flow_cap, engine.ifindex())
+                {
+                    obligations_valid = false;
+                    eprintln!("[qos-core] obligations: {err}");
+                    receipt_due = true;
+                } else {
+                    obligations_valid = true;
+                    last_obligations = now;
+                }
+            }
+            if marker != engine.ifindex() && link_error.is_none() {
+                match operation.publish_marker(engine.iface(), engine.ifindex()) {
+                    Ok(()) => marker = engine.ifindex(),
+                    Err(e) => eprintln!("[qos-core] marker: {e}"),
+                }
+            }
+            if latest == operation.desired
+                && control_due
+                && (receipt_due
+                    || now.saturating_sub(last_verify) >= Duration::from_secs(5)
+                    || link_error.is_some()
+                    || engine.needs_full_resync)
+            {
+                let outcome = if link_error.is_some() || marker != engine.ifindex() {
+                    Outcome::Failed("links")
+                } else if engine.needs_full_resync || engine.verify_policy().is_err() {
+                    engine.needs_full_resync = true;
+                    Outcome::Failed("maps")
+                } else if !obligations_valid {
+                    Outcome::Failed("obligations")
+                } else if ns.reason != "ok" {
+                    Outcome::Failed("qdisc")
+                } else {
+                    Outcome::Applied
+                };
+                receipt_due = !matches!(outcome, Outcome::Applied);
+                if let Err(e) = operation.receipt(outcome, &cur_policy, active_flow_cap) {
+                    eprintln!("[qos-core] receipt: {e}");
+                    receipt_due = true;
+                }
+                last_verify = now;
+            }
+            let at = records::now_ms();
+            let mut proof = measurement::proof(&operation, engine.ifindex(), &ns, at);
             let gs = engine.read_global_state();
+            if let Ok(global) = &gs {
+                let cfg = cur_policy.global;
+                let keep = 100 - cfg.game_reserve_pct.min(50);
+                if global.last_game_ns > 0
+                    && cfg.game_prio_enabled != 0
+                    && global.last_now_ns.saturating_sub(global.last_game_ns)
+                        < qos_common::GAME_ACTIVE_WINDOW_NS
+                    && [cfg.dl_rate_bps, cfg.ul_rate_bps]
+                        .iter()
+                        .any(|&n| n > 0 && u128::from(n) * u128::from(keep) < 12_500_000)
+                {
+                    proof.actuator = false;
+                }
+            }
             let lat = prober.snapshot();
-            let totals = nss_qdisc.read_wan_traffic_totals();
+            if control_due {
+                sample = meter.sample(Input {
+                    op: &operation,
+                    at,
+                    index: engine.ifindex(),
+                    active: !receipt_due
+                        && !engine.needs_full_resync
+                        && link_error.is_none()
+                        && pressure.optional(),
+                    managed: cur_policy.mwan_sync.enabled,
+                    snapshot: publication.as_ref(),
+                    gs: gs.as_ref().ok(),
+                    proof,
+                    leaves: nss_qdisc.leaves(),
+                });
+            }
             let elapsed = started.elapsed();
             if let Ok(gs) = &gs {
                 if control_due {
                     let rates =
-                        control.sample(&cur_policy.global, gs, elapsed.as_secs_f64(), totals);
+                        control.sample(&cur_policy.global, gs, elapsed.as_secs_f64(), sample);
                     if rates.valid && !engine.needs_full_resync && link_error.is_none() {
                         prober.set_load(autorate.load(rates.dl_bps, rates.ul_bps));
                         if let Some((dl, ul)) = autorate.step(rates.dl_bps, rates.ul_bps, &lat) {
@@ -402,7 +564,7 @@ fn main() {
                         prober.set_load(autorate::Load::Unknown);
                         autorate.missing_load(lat.sequence);
                     }
-                    if let Some(t) = &mut tuner {
+                    if let Some(t) = tuner.as_mut().filter(|_| pressure.optional()) {
                         t.tick(rates.pps(), rates.activity);
                     }
                 }
@@ -414,17 +576,33 @@ fn main() {
                 }
             }
 
-            if control_due || reason != SyncReason::Periodic {
-                nss_qdisc.sync(&cur_policy, reason, started.elapsed(), publication.as_ref());
+            if old_rates
+                != (
+                    cur_policy.global.dl_rate_bps,
+                    cur_policy.global.ul_rate_bps,
+                    active_flow_cap,
+                )
+            {
+                revision = revision.saturating_add(1);
+                if reason == SyncReason::UploadChanged && pressure.optional() {
+                    nss_qdisc.sync(&cur_policy, reason, now, publication.as_ref());
+                }
             }
 
             if export_due {
-                if let (Ok(gs), Some((path, tracker, clients))) = (&gs, &mut exporter) {
-                    let states = match engine.read_client_states(clients) {
-                        Ok(()) => Some(&*clients),
-                        Err(e) => {
-                            eprintln!("[qos-core] CLIENT_STATE unavailable: {e}");
-                            None
+                if let Some((path, tracker, clients)) = &mut exporter {
+                    let empty = qos_common::GlobalState::default();
+                    let gs = gs.as_ref().unwrap_or(&empty);
+                    let states = if !pressure.optional() {
+                        clients.clear();
+                        None
+                    } else {
+                        match engine.read_client_states(clients) {
+                            Ok(()) => Some(&*clients),
+                            Err(e) => {
+                                eprintln!("[qos-core] CLIENT_STATE unavailable: {e}");
+                                None
+                            }
                         }
                     };
                     let json = tracker.render_json(Telemetry {
@@ -432,13 +610,13 @@ fn main() {
                         ifindex: engine.ifindex(),
                         policy_generation,
                         request_id: &cur_policy.request_id,
-                        degraded_reason: link_error.as_deref().unwrap_or(
-                            if engine.needs_full_resync {
-                                "policy map resync pending"
-                            } else {
-                                ""
-                            },
-                        ),
+                        degraded_reason: if link_error.is_some() {
+                            "links"
+                        } else if engine.needs_full_resync {
+                            "maps"
+                        } else {
+                            ""
+                        },
                         uptime_s: elapsed.as_secs(),
                         now_mono_s: elapsed.as_secs_f64(),
                         interval_ms: cli.stats_interval_ms,
@@ -451,10 +629,34 @@ fn main() {
                         mwan: &mwan_snap,
                         tuner: tuner.as_ref().map(|t| t.snapshot()).as_ref(),
                         nss_qdisc: Some(&nss_qdisc.snapshot()),
-                        wan_totals: totals,
+                        sample,
                     });
-                    if let Err(e) = write_atomic(path, json) {
+                    let Some(next_seq) = seq.checked_add(1) else {
+                        eprintln!("sequence exhausted");
+                        break;
+                    };
+                    let sync = if cur_policy.mwan_sync.enabled {
+                        publication.as_ref().map_or("missing", |s| s.reason)
+                    } else {
+                        "standalone"
+                    };
+                    let report = Publication {
+                        op: &operation,
+                        seq: next_seq,
+                        errors,
+                        revision,
+                        pressure: pressure.name(),
+                        ecn: proof.ecn,
+                        at,
+                        sample,
+                        snapshot: publication.as_ref(),
+                        sync,
+                    };
+                    if let Err(e) = report.write(path, json) {
+                        errors = errors.saturating_add(1);
                         eprintln!("[qos-core] write {}: {e}", path.display());
+                    } else {
+                        seq = next_seq;
                     }
                 }
             }
@@ -471,6 +673,12 @@ fn main() {
     }
 
     nss_qdisc.teardown();
+    if latest == operation.desired {
+        if let Err(e) = operation.receipt(Outcome::Failed("stopped"), &cur_policy, active_flow_cap)
+        {
+            eprintln!("[qos-core] stop receipt: {e}");
+        }
+    }
     drop(prober);
     if let Some(ref stats_path) = cli.stats_file {
         if let Err(e) = std::fs::remove_file(stats_path) {

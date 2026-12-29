@@ -1,8 +1,8 @@
+pub mod apply;
+pub mod measurement;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::fs;
 use std::net::Ipv4Addr;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use qos_common::{
@@ -45,7 +45,9 @@ fn json_esc(s: &str) -> String {
     out
 }
 
-pub type WanTotals = (u64, u64, u64, u64, u64);
+mod snapshot;
+use crate::measurement::Sample;
+pub use snapshot::Publication;
 
 pub struct Telemetry<'a> {
     pub iface: &'a str,
@@ -65,10 +67,11 @@ pub struct Telemetry<'a> {
     pub mwan: &'a MwanSyncSnapshot,
     pub tuner: Option<&'a TunerSnapshot>,
     pub nss_qdisc: Option<&'a NssQdiscSnapshot>,
-    pub wan_totals: Option<WanTotals>,
+    pub sample: Sample,
 }
 
 struct Row {
+    valid: bool,
     ip_u32: u32,
     rx_bps: u64,
     tx_bps: u64,
@@ -100,11 +103,6 @@ impl Rates {
 pub struct RateTracker {
     last_game: Option<(u64, f64)>,
     prev_global: Option<(GlobalState, f64)>,
-    prev_wan_totals: Option<(WanTotals, f64)>,
-    hw_rx_bytes: u64,
-    hw_tx_bytes: u64,
-    hw_rx_pkts: u64,
-    hw_tx_pkts: u64,
     prev_clients: HashMap<u32, (ClientState, f64)>,
     prev_client_time: Option<f64>,
     rows: Vec<Row>,
@@ -121,77 +119,31 @@ impl RateTracker {
         cfg: &GlobalConfig,
         gs: &GlobalState,
         now_mono_s: f64,
-        wan_totals: Option<WanTotals>,
+        sample: Sample,
     ) -> Rates {
-        let valid = self.prev_global.is_some_and(|(prev, _)| {
-            gs.total_rx_bytes >= prev.total_rx_bytes && gs.total_tx_bytes >= prev.total_tx_bytes
-        });
-        let mut wan_valid = false;
-        let (dl_bps, ul_bps, rx_pps, tx_pps, game_pps, drop_pps) =
-            if let Some((pg, pt)) = self.prev_global {
-                let dt = (now_mono_s - pt).max(0.1);
-                let drx_b = gs.total_rx_bytes.saturating_sub(pg.total_rx_bytes) as f64;
-                let dtx_b = gs.total_tx_bytes.saturating_sub(pg.total_tx_bytes) as f64;
-                let drx_p = gs.total_rx_pkts.saturating_sub(pg.total_rx_pkts) as f64;
-                let dtx_p = gs.total_tx_pkts.saturating_sub(pg.total_tx_pkts) as f64;
-                let dgm = gs.total_game_pkts.saturating_sub(pg.total_game_pkts) as f64;
-                let ddr = gs
-                    .total_dl_dropped
-                    .saturating_add(gs.total_ul_dropped)
-                    .saturating_sub(pg.total_dl_dropped.saturating_add(pg.total_ul_dropped))
-                    as f64;
-                (
-                    (drx_b / dt) as u64,
-                    (dtx_b / dt) as u64,
-                    (drx_p / dt) as u64,
-                    (dtx_p / dt) as u64,
-                    (dgm / dt) as u64,
-                    (ddr / dt) as u64,
-                )
-            } else {
-                (0, 0, 0, 0, 0, 0)
-            };
-        self.prev_global = Some((*gs, now_mono_s));
-
-        // When Qualcomm NSS/ECM hardware offload is active, 99%+ of forwarded bytes bypass
-        // br-lan eBPF after handshake; fuse sysfs WAN leaf counters (which carry ECM pcpu_stats)
-        // so live dashboard curves, peak telemetry, and AutoRate stay accurate.
-        let (dl_bps, ul_bps, rx_pps, tx_pps) = match wan_totals {
-            Some(cur_w) => {
-                let fused = if let Some((prev_w, pt)) = self.prev_wan_totals {
-                    // Guard against WAN set changes or counter reset when a macvlan restarts
-                    if cur_w.0 == prev_w.0 && cur_w.1 >= prev_w.1 && cur_w.2 >= prev_w.2 {
-                        wan_valid = true;
-                        let wdt = (now_mono_s - pt).max(0.1);
-                        let drx_b = cur_w.1 - prev_w.1;
-                        let dtx_b = cur_w.2 - prev_w.2;
-                        let drx_p = cur_w.3.saturating_sub(prev_w.3);
-                        let dtx_p = cur_w.4.saturating_sub(prev_w.4);
-                        self.hw_rx_bytes = self.hw_rx_bytes.saturating_add(drx_b);
-                        self.hw_tx_bytes = self.hw_tx_bytes.saturating_add(dtx_b);
-                        self.hw_rx_pkts = self.hw_rx_pkts.saturating_add(drx_p);
-                        self.hw_tx_pkts = self.hw_tx_pkts.saturating_add(dtx_p);
-                        let w_dl = (drx_b as f64 / wdt) as u64;
-                        let w_ul = (dtx_b as f64 / wdt) as u64;
-                        let w_rxp = (drx_p as f64 / wdt) as u64;
-                        let w_txp = (dtx_p as f64 / wdt) as u64;
-                        (
-                            dl_bps.max(w_dl),
-                            ul_bps.max(w_ul),
-                            rx_pps.max(w_rxp),
-                            tx_pps.max(w_txp),
-                        )
-                    } else {
-                        (dl_bps, ul_bps, rx_pps, tx_pps)
-                    }
-                } else {
-                    (dl_bps, ul_bps, rx_pps, tx_pps)
-                };
-                self.prev_wan_totals = Some((cur_w, now_mono_s));
-                fused
-            }
-            None => (dl_bps, ul_bps, rx_pps, tx_pps),
+        let valid = sample.rates.is_some();
+        let wan_valid = valid && sample.source == "wan_leaf";
+        let (dl_bps, ul_bps) = sample.rates.unwrap_or_default();
+        let (rx_pps, tx_pps, game_pps, drop_pps) = if let Some((pg, pt)) = self.prev_global {
+            let dt = (now_mono_s - pt).max(0.1);
+            let drx_p = gs.total_rx_pkts.saturating_sub(pg.total_rx_pkts) as f64;
+            let dtx_p = gs.total_tx_pkts.saturating_sub(pg.total_tx_pkts) as f64;
+            let dgm = gs.total_game_pkts.saturating_sub(pg.total_game_pkts) as f64;
+            let ddr = gs
+                .total_dl_dropped
+                .saturating_add(gs.total_ul_dropped)
+                .saturating_sub(pg.total_dl_dropped.saturating_add(pg.total_ul_dropped))
+                as f64;
+            (
+                (drx_p / dt) as u64,
+                (dtx_p / dt) as u64,
+                (dgm / dt) as u64,
+                (ddr / dt) as u64,
+            )
+        } else {
+            (0, 0, 0, 0)
         };
+        self.prev_global = Some((*gs, now_mono_s));
 
         if dl_bps > self.peak_dl_bps {
             self.peak_dl_bps = dl_bps;
@@ -251,7 +203,7 @@ impl RateTracker {
             mwan,
             tuner,
             nss_qdisc,
-            wan_totals,
+            sample,
         } = telemetry;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -268,29 +220,32 @@ impl RateTracker {
             activity,
             valid,
             wan_valid,
-        } = self.sample(cfg, gs, now_mono_s, wan_totals);
+        } = self.sample(cfg, gs, now_mono_s, sample);
         let game_active = activity == GameActivity::Active;
         if self.history.len() >= HISTORY_CAP {
             self.history.pop_front();
         }
-        self.history.push_back(HistPoint {
-            time_s: now_mono_s,
-            dl_kbps: (dl_bps.saturating_mul(8)) / 1000,
-            ul_kbps: (ul_bps.saturating_mul(8)) / 1000,
-            game_pps,
-            drop_pps,
-            delta_rtt_x10: (lat.delta_ms.max(0.0) * 10.0).round() as u64,
-        });
-
+        if !valid {
+            self.history.clear();
+        } else {
+            self.history.push_back(HistPoint {
+                time_s: now_mono_s,
+                dl_kbps: (dl_bps.saturating_mul(8)) / 1000,
+                ul_kbps: (ul_bps.saturating_mul(8)) / 1000,
+                game_pps,
+                drop_pps,
+                delta_rtt_x10: (lat.delta_ms.max(0.0) * 10.0).round() as u64,
+            });
+        }
         let eff_dl_cap = if cfg.dl_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
-            (u128::from(cfg.dl_rate_bps) * u128::from(keep) / 100) as u64
+            ((u128::from(cfg.dl_rate_bps) * u128::from(keep) / 100) as u64).max(125_000)
         } else {
             cfg.dl_rate_bps
         };
         let eff_ul_cap = if cfg.ul_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
-            (u128::from(cfg.ul_rate_bps) * u128::from(keep) / 100) as u64
+            ((u128::from(cfg.ul_rate_bps) * u128::from(keep) / 100) as u64).max(125_000)
         } else {
             cfg.ul_rate_bps
         };
@@ -307,6 +262,7 @@ impl RateTracker {
                     .unwrap_or(now_mono_s))
             .max(0.1);
             for (&ip_u32, &st) in clients {
+                let known = self.prev_clients.contains_key(&ip_u32);
                 let (prev, last) = self
                     .prev_clients
                     .get(&ip_u32)
@@ -326,6 +282,7 @@ impl RateTracker {
                 let gpps = rate(st.game_pkts, prev.game_pkts);
                 let ago_s = (now_mono_s - last_s).max(0.0) as u64;
                 rows.push(Row {
+                    valid: known && st.rx_bytes >= prev.rx_bytes && st.tx_bytes >= prev.tx_bytes,
                     ip_u32,
                     rx_bps,
                     tx_bps,
@@ -335,6 +292,10 @@ impl RateTracker {
                     ago_s,
                 });
             }
+        }
+        if !clients_valid {
+            self.prev_clients.clear();
+            self.prev_client_time = None;
         }
         let observed_clients = rows.len();
         let rank = |r: &Row| {
@@ -371,10 +332,10 @@ impl RateTracker {
             self.peak_dl_bps,
             self.peak_ul_bps,
             self.peak_game_pps,
-            gs.total_rx_bytes.max(self.hw_rx_bytes),
-            gs.total_tx_bytes.max(self.hw_tx_bytes),
-            gs.total_rx_pkts.max(self.hw_rx_pkts),
-            gs.total_tx_pkts.max(self.hw_tx_pkts),
+            gs.total_rx_bytes,
+            gs.total_tx_bytes,
+            gs.total_rx_pkts,
+            gs.total_tx_pkts,
             gs.total_game_pkts,
             gs.total_game_bytes,
             gs.total_ack_pkts,
@@ -488,8 +449,8 @@ impl RateTracker {
         if let Some(nsnap) = nss_qdisc {
             let _ = write!(
                 out,
-                "\"nss_offload\":{{\"backend\":\"{}\",\"ecm_active\":{},\"qdisc_capable\":{},\"qdisc_active\":{},\"hw_prio_active\":{},\"shaper_dev\":\"{}\",\"lanes\":{},\"ul_kbit\":{},\"fastlane\":{}}},",
-                nsnap.backend.as_str(),
+                "\"nss_offload\":{{\"backend\":\"{}\",\"reason\":\"{}\",\"verified\":{},\"hw_flowtable_active\":{},\"ecm_active\":{},\"qdisc_capable\":{},\"qdisc_active\":{},\"hw_prio_active\":{},\"shaper_dev\":\"{}\",\"lanes\":{},\"ul_kbit\":{},\"fastlane\":{}}},",
+                nsnap.backend.as_str(), nsnap.reason, nsnap.verified, nsnap.hw_flowtable_active,
                 if nsnap.ecm_active { "true" } else { "false" },
                 if nsnap.qdisc_capable { "true" } else { "false" },
                 if nsnap.qdisc_active { "true" } else { "false" },
@@ -519,7 +480,8 @@ impl RateTracker {
             };
             let _ = write!(
                 out,
-                "{{\"ip\":\"{ip}\",\"prio\":\"{prio_str}\",\"dl_cap_bps\":{},\"ul_cap_bps\":{},\"rx_bps\":{},\"tx_bps\":{},\"rx_pps\":{},\"tx_pps\":{},\"game_pps\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"tcp_pkts\":{},\"udp_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"ago_s\":{}}}",
+                "{{\"ip\":\"{ip}\",\"rates_valid\":{},\"prio\":\"{prio_str}\",\"dl_cap_bps\":{},\"ul_cap_bps\":{},\"rx_bps\":{},\"tx_bps\":{},\"rx_pps\":{},\"tx_pps\":{},\"game_pps\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"tcp_pkts\":{},\"udp_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"ago_s\":{}}}",
+                r.valid,
                 pol.dl_rate_bps,
                 pol.ul_rate_bps,
                 r.rx_bps,
@@ -545,67 +507,11 @@ impl RateTracker {
     }
 }
 
-pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_name = format!(
-        "{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("qos_stats.json"),
-        std::process::id()
-    );
-    let tmp = path.with_file_name(tmp_name);
-    if let Err(e) = fs::remove_file(&tmp) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(e);
-        }
-    }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let result = f
-        .write_all(data.as_bytes())
-        .and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        if let Err(e) = fs::remove_file(&tmp) {
-            eprintln!("[qos-core] remove incomplete {}: {e}", tmp.display());
-        }
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn atomic_write_preserves_destination_and_cleans_up_on_rename_error() {
-        let dir = std::env::current_dir()
-            .expect("working directory")
-            .join(format!("qos-stats-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("test directory");
-        let path = dir.join("stats");
-        write_atomic(&path, "first").expect("create stats");
-        write_atomic(&path, "next").expect("replace stats");
-        assert_eq!(fs::read_to_string(&path).expect("read stats"), "next");
-        fs::remove_file(&path).expect("remove fixture");
-        fs::create_dir(&path).expect("block rename");
-        assert!(write_atomic(&path, "unpublished").is_err());
-        assert!(path.is_dir());
-        assert_eq!(fs::read_dir(&dir).expect("list directory").count(), 1);
-        fs::remove_dir(&path).expect("remove fixture directory");
-        fs::remove_dir(&dir).expect("remove test directory");
-    }
-
-    #[test]
-    fn recovery_spans_missing_read_and_keeps_only_top_64() {
+    fn recovery_breaks_missing_read_and_keeps_only_top_64() {
         let mut tracker = RateTracker::default();
         let cfg = GlobalConfig::default();
         let mut gs = GlobalState::default();
@@ -643,7 +549,7 @@ mod tests {
                 mwan: &mwan,
                 tuner: None,
                 nss_qdisc: None,
-                wan_totals: None,
+                sample: Sample::default(),
             });
             if t == 1 {
                 assert!(json.contains("\"clients_valid\":false"));
@@ -652,7 +558,7 @@ mod tests {
                 assert!(json.contains("\"ip\":\"0.0.0.64\""));
                 assert!(!json.contains("\"ip\":\"0.0.0.65\""));
                 if t == 2 {
-                    assert_eq!(json.matches("\"rx_bps\":10000000,").count(), 64);
+                    assert_eq!(json.matches("\"rates_valid\":false,").count(), 65);
                 }
             }
         }
@@ -662,10 +568,10 @@ mod tests {
         );
         let mut control = RateTracker::default();
         gs.total_rx_bytes = 1_000_000_000;
-        control.sample(&cfg, &gs, 0.0, None);
+        control.sample(&cfg, &gs, 0.0, Sample::default());
         gs.total_rx_bytes = 1_020_000_000;
-        let recovered = control.sample(&cfg, &gs, 2.0, None);
-        assert_eq!(recovered.dl_bps, 10_000_000);
+        let recovered = control.sample(&cfg, &gs, 2.0, Sample::default());
+        assert!(!recovered.valid);
         assert_eq!(
             (
                 control.output.capacity(),
@@ -673,10 +579,6 @@ mod tests {
                 control.history.capacity()
             ),
             (0, 0, 0)
-        );
-        println!(
-            "Q06 1 GB -> missing -> 1.02 GB: {} B/s over two seconds",
-            recovered.dl_bps
         );
     }
 
@@ -733,7 +635,7 @@ mod tests {
                     mwan: &mwan,
                     tuner: None,
                     nss_qdisc: None,
-                    wan_totals: None,
+                    sample: Sample::default(),
                 })
                 .to_owned()
         };

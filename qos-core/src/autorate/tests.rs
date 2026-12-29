@@ -274,3 +274,37 @@ fn total_recent_loss_reports_na_instead_of_stale_rtt() {
     assert_eq!(rec.cur_ms, 8.0);
     assert_ne!(rec.grade, "N/A");
 }
+
+#[test]
+fn p1_unknown_load_freezes_baseline_and_votes() {
+    let mut p = ProbeState::default();
+    let ip = Ipv4Addr::LOCALHOST;
+    p.set_load(Load::Idle);
+    p.record_sample(Some(20.), ip);
+    p.set_load(Load::Unknown);
+    for rtt in [1., 40., 1., 100.] {
+        p.record_sample(Some(rtt), ip);
+    }
+    assert_eq!(p.baseline_and_previous[&ip].0, 20.);
+    assert_eq!(p.idle_since, None);
+    let mut c = AutoRateController::new(AutoRateConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    let baseline = c.status();
+    for t in 1..=60 {
+        c.missing_load(t);
+        let lat = LatencySnapshot {
+            sequence: t,
+            samples: 5,
+            success_mask: 1,
+            delta_ms: if t % 2 == 0 { 40. } else { 1. },
+            ..Default::default()
+        };
+        assert!(c
+            .step(baseline.cur_dl_bps, baseline.cur_ul_bps, &lat)
+            .is_none());
+    }
+    assert_eq!(c.status().adjustments, 0);
+    println!("B frozen load suppresses 60/60 latency rounds and holds 20 ms idle baseline");
+}
