@@ -491,7 +491,7 @@ impl NssQdiscManager {
             extract_fastlane_selectors(&policy.clients, &policy.custom_ports);
         let want_marks = AppliedMarks {
             lanes,
-            wan_devs: expand_wan_dev_hierarchy(&wan_devs),
+            wan_devs: expand_wan_dev_hierarchy(wan_devs),
             game_prio,
             vip_ips,
             custom_udp_ports,
