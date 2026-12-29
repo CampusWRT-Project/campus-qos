@@ -108,7 +108,7 @@ pub(super) fn expand_wan_dev_hierarchy(wan_devs: &[String]) -> Vec<String> {
     all.into_iter().collect()
 }
 
-pub(super) fn netdev_driver_name(dev: &str) -> Option<String> {
+fn netdev_driver_name(dev: &str) -> Option<String> {
     if !is_valid_dev_token(dev) {
         return None;
     }
@@ -116,7 +116,7 @@ pub(super) fn netdev_driver_name(dev: &str) -> Option<String> {
     link.file_name()?.to_str().map(String::from)
 }
 
-pub(super) fn resolve_ppe_shaping_port_with(
+fn resolve_ppe_shaping_port_with(
     wan_devs: &[String],
     mut get_driver: impl FnMut(&str) -> Option<String>,
     mut get_lowers: impl FnMut(&str) -> Vec<String>,
@@ -125,9 +125,9 @@ pub(super) fn resolve_ppe_shaping_port_with(
         return None;
     }
     let mut ppe_ports = BTreeSet::new();
-    let mut current: Vec<String> = wan_devs.to_vec();
+    let mut current: BTreeSet<_> = wan_devs.iter().cloned().collect();
     for _ in 0..4 {
-        let mut next = Vec::new();
+        let mut next = BTreeSet::new();
         for dev in current {
             if !is_valid_dev_token(&dev) {
                 return None;
@@ -137,7 +137,7 @@ pub(super) fn resolve_ppe_shaping_port_with(
                 continue;
             }
             let lowers = get_lowers(&dev);
-            if lowers.is_empty() {
+            if lowers.is_empty() || (dev.starts_with("pppoe-") && lowers.len() != 1) {
                 return None;
             }
             next.extend(lowers);
@@ -173,6 +173,9 @@ pub(super) fn resolve_shaping_point(wan_devs: &[String]) -> Option<(String, bool
                 continue;
             }
             let lowers = sysfs_lowers(&dev);
+            if dev.starts_with("pppoe-") && lowers.len() != 1 {
+                return None;
+            }
             if lowers.is_empty() {
                 leaf_devs.insert(dev);
             } else {
@@ -253,6 +256,18 @@ br-lan\t0003A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF
         // Two independent PPE ports must not be shaped asymmetrically.
         assert_eq!(
             resolve_ppe_shaping_port_with(&["mdw1".into(), "lan1".into()], drv, low),
+            None
+        );
+        // A PPPoE session with no unique lower device is ambiguous even
+        // when both paths would eventually lead to the same PPE port.
+        assert_eq!(
+            resolve_ppe_shaping_port_with(&["pppoe-wan".into()], drv, |d| {
+                if d == "pppoe-wan" {
+                    vec!["mdw1".into(), "mdm2".into()]
+                } else {
+                    low(d)
+                }
+            }),
             None
         );
         // Non-PPE WAN returns None.

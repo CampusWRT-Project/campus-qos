@@ -9,7 +9,7 @@
 //!   direct EDMA physical WAN ports (e.g. IPQ807x/IPQ60xx).
 //! - Builds a verified `nssprio` + `nsstbl` + `nssfq_codel` (+ 64-pkt `nsspfifo` gaming fast
 //!   lane) firmware tree (`accel_mode 0`), always installing `set_default` first and rolling
-//!   back to unshaped immediately if tc readback disagrees (never black-holes a port).
+//!   back a failed rate change only while its full fingerprint is still owned.
 //! - Installs atomic nftables `table inet campusqos_nss` (`priority mangle - 1`) rules to
 //!   steer WAN egress flows via `meta priority set 10:0` (shaped) and `100:0` (gaming/VIP
 //!   fast lane), which ECM copies into NSS `flow_qos_tag` (low nibble `0` for `ath11k` TID safety).
@@ -18,9 +18,11 @@
 mod backend;
 mod marks;
 mod ppe;
-use backend::HwOffloadBackend;
 mod tc;
 mod wan;
+
+use backend::HwOffloadBackend;
+
 #[derive(Clone, Debug)]
 pub struct Leaf {
     pub index: u32,
@@ -35,10 +37,7 @@ use marks::{
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-use tc::{
-    apply_and_verify_tc_plan, build_tc_plan, calc_nss_params, remove_tree, root_available,
-    tc_show_qdisc,
-};
+use tc::{remove_tree, root_available, tc_show_qdisc, Identity, Update};
 use wan::{discover_wan_devs, expand_wan_dev_hierarchy, resolve_shaping_point};
 
 use crate::policy::LoadedPolicy;
@@ -64,6 +63,8 @@ pub struct NssQdiscSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AppliedTree {
     phys_dev: String,
+    identity: Identity,
+    base_mtu: u32,
     lanes: bool,
     ul_kbit: u64,
     game_prio: bool,
@@ -125,6 +126,8 @@ impl SyncSchedule {
 
 pub struct NssQdiscManager {
     schedule: SyncSchedule,
+    writer: Option<fs::File>,
+    uncertain: bool,
     applied_tree: Option<AppliedTree>,
     applied_marks: Option<AppliedMarks>,
     yielded_external_dev: Option<String>,
@@ -141,6 +144,8 @@ impl NssQdiscManager {
     pub fn new() -> Self {
         Self {
             schedule: SyncSchedule::default(),
+            writer: None,
+            uncertain: false,
             applied_tree: None,
             applied_marks: None,
             yielded_external_dev: None,
@@ -212,6 +217,11 @@ impl NssQdiscManager {
         now: Duration,
         mwan: Option<&MwanSnapshot>,
     ) {
+        if self.uncertain {
+            self.reason = "uncertain";
+            self.verified = false;
+            return;
+        }
         let managed = policy.mwan_sync.enabled;
         let known = mwan.filter(|m| managed && matches!(m.reason, "ok" | "all_down"));
         let hw_ft = backend::is_hw_flowtable_active();
@@ -234,6 +244,22 @@ impl NssQdiscManager {
         self.verified = false;
         self.hw_flowtable_active = hw_ft;
         let next = backend::detect_hw_backend();
+        // CPU-only operation needs no qdisc lease unless a stale marker remains.
+        if next == HwOffloadBackend::None && self.backend == next && !backend::marker_exists() {
+            return;
+        }
+        // Both backends and the CampusGuard marker have a single writer.
+        // Keep the lease across device switches and rate changes.
+        if self.writer.is_none() {
+            let lock = fs::File::open(crate::records::DIR)
+                .ok()
+                .filter(|f| f.try_lock().is_ok());
+            if lock.is_none() {
+                self.reason = "writer_conflict";
+                return;
+            }
+            self.writer = lock;
+        }
         if next != self.backend {
             self.teardown();
             if self.reason != "ok" {
@@ -254,12 +280,19 @@ impl NssQdiscManager {
         };
         if !enabled || !active {
             self.teardown();
+            if self.reason == "ok" {
+                self.writer = None;
+            }
             return;
         }
         if managed && known.is_none() {
             self.reason = "topology_unknown";
         } else {
-            let wan_devs = discover_wan_devs(known);
+            // Managed shaping must cover failover links, while counters use only healthy leaves.
+            let wan_devs = known.map_or_else(
+                || self.wan_leaf_devs.clone(),
+                |s| discover_wan_devs(Some(s)),
+            );
             if next == HwOffloadBackend::NssEcm {
                 self.sync_nss_ecm(policy, now, &wan_devs);
             } else {
@@ -276,6 +309,9 @@ impl NssQdiscManager {
             eprintln!("[qos-core] hw shaper marker: {e}");
             self.reason = "marker_uncertain";
             self.verified = false;
+            if let Err(e) = backend::clear_marker() {
+                eprintln!("[qos-core] clear stale hw shaper marker: {e}");
+            }
         }
     }
 
@@ -303,6 +339,14 @@ impl NssQdiscManager {
             return;
         }
 
+        let Some(identity) = Identity::read(&phys_dev) else {
+            self.reason = "identity_unknown";
+            return;
+        };
+        let Some(base_mtu) = shared_mtu(wan_devs.iter().map(|d| read_iface_mtu(d))) else {
+            self.reason = "mtu_conflict";
+            return;
+        };
         // Release the old device before checking ownership on the new one.
         if self
             .applied_tree
@@ -333,6 +377,8 @@ impl NssQdiscManager {
 
         let want_tree = AppliedTree {
             phys_dev: phys_dev.clone(),
+            identity,
+            base_mtu,
             lanes,
             ul_kbit,
             game_prio,
@@ -345,36 +391,32 @@ impl NssQdiscManager {
                 self.reason = "coalescing";
                 return;
             }
-            if self.applied_tree.is_some() {
-                self.teardown();
-                if self.applied_tree.is_some() {
-                    self.schedule.failed(now, phys_dev);
-                    return;
+            if let Some(previous) = &self.applied_tree {
+                // Do not replace the root for a rate update. Topology changes
+                // require a controlled teardown with proven tag withdrawal.
+                match tc::change_rate(previous, &want_tree) {
+                    Update::Applied => {}
+                    Update::Restored => {
+                        self.reason = "rate_restored";
+                        self.schedule.failed(now, phys_dev);
+                        return;
+                    }
+                    Update::Foreign => {
+                        self.reason = "ownership_or_topology_changed";
+                        self.schedule.failed(now, phys_dev);
+                        return;
+                    }
+                    Update::Uncertain => {
+                        self.uncertain = true;
+                        self.reason = "uncertain";
+                        return;
+                    }
                 }
-            }
-
-            let base_mtu =
-                read_iface_mtu(wan_devs.first().map(|s| s.as_str()).unwrap_or(&phys_dev))
-                    .unwrap_or(1500);
-            let params = calc_nss_params(ul_kbit, base_mtu, burst_ms);
-            let plan = build_tc_plan(&want_tree, &params);
-
-            if !apply_and_verify_tc_plan(&want_tree, &plan) {
-                eprintln!(
-                    "[qos-core] nss-qdisc: failed to install verified NSS qdisc tree on {phys_dev} (retrying in {}s)",
-                    FAILURE_BACKOFF.as_secs()
-                );
+            } else if !tc::install(&want_tree) {
                 self.reason = "install_uncertain";
-                self.applied_tree = None;
-                self.applied_marks = None;
                 self.schedule.failed(now, phys_dev);
                 return;
             }
-
-            eprintln!(
-                "[qos-core] nss-qdisc: installed hardware shaper on {phys_dev} (lanes={lanes}, ul={ul_kbit}kbit, burst={}B, limit={}p, fastlane={game_prio})",
-                params.burst, params.limit
-            );
             self.applied_tree = Some(want_tree.clone());
         }
 
@@ -420,12 +462,18 @@ impl NssQdiscManager {
 
     pub fn teardown(&mut self) {
         self.verified = false;
-        if let Err(e) = backend::clear_marker() {
-            eprintln!("[qos-core] clear hw shaper marker: {e}");
-            self.reason = "marker_uncertain";
+        if self.writer.is_some() {
+            if let Err(e) = backend::clear_marker() {
+                eprintln!("[qos-core] clear hw shaper marker: {e}");
+                self.reason = "marker_uncertain";
+            }
         }
         if let Err(reason) = self.ppe.teardown() {
             self.reason = reason;
+            return;
+        }
+        if self.uncertain {
+            self.reason = "uncertain";
             return;
         }
         if self.applied_marks.is_some() {
@@ -466,6 +514,11 @@ fn is_nss_qdisc_loaded() -> bool {
 
 fn bps_to_kbit(bps: u64) -> Option<u64> {
     (bps >= 125_000).then_some(bps / 125)
+}
+
+fn shared_mtu(mut mtus: impl Iterator<Item = Option<u32>>) -> Option<u32> {
+    let first = mtus.next()??;
+    mtus.all(|m| m == Some(first)).then_some(first)
 }
 
 fn read_iface_mtu(dev: &str) -> Option<u32> {
@@ -520,6 +573,9 @@ mod tests {
 
     #[test]
     fn p1_minimum_churn_and_cleanup() {
+        assert_eq!(shared_mtu([Some(1500), Some(1492)].into_iter()), None);
+        assert_eq!(shared_mtu([Some(1500), None].into_iter()), None);
+        assert_eq!(shared_mtu([Some(1500), Some(1500)].into_iter()), Some(1500));
         assert_eq!(bps_to_kbit(62500), None);
         assert_eq!(bps_to_kbit(124999), None);
         assert_eq!(bps_to_kbit(125000), Some(1000));
@@ -536,6 +592,8 @@ mod tests {
         let mut manager = NssQdiscManager::new();
         manager.applied_tree = Some(AppliedTree {
             phys_dev: "qos-absent".into(),
+            identity: Identity::default(),
+            base_mtu: 1500,
             lanes: false,
             game_prio: false,
             ul_kbit: 1200,

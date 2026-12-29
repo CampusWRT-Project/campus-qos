@@ -12,7 +12,7 @@ pub const DEFAULT_BURST_HORIZON_NS: u64 = 30_000_000; // 30 ms max EDT horizon
 pub const DEFAULT_GAME_RESERVE_PCT: u32 = 15; // 15% bulk headroom when gaming active
 pub const GAME_ACTIVE_WINDOW_NS: u64 = 3_000_000_000; // 3 s hold window after last game pkt
 pub const GAME_ACTIVE_MIN_PPS: u32 = 20;
-pub const QOS_EBPF_ABI_VERSION: u32 = 2;
+pub const QOS_EBPF_ABI_VERSION: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +48,77 @@ impl Default for GlobalConfig {
     }
 }
 
+/// All scalar controls, including both FLOW_CAP rates, switch together.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BankConfig {
+    pub global: GlobalConfig,
+    pub flow_dl: u64,
+    pub flow_ul: u64,
+    pub media_generation: u32,
+    pub abi_version: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PolicySelector {
+    pub generation: u32,
+    pub active_bank: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MediaEntry {
+    pub expires_boot_ns: u64,
+    pub media_generation: u32,
+    pub lan_ifindex: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LimitClock {
+    pub dl_last_ns: u64,
+    pub ul_last_ns: u64,
+}
+
+/// Per-CPU, indexed by direction (0 down, 1 up).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reasons {
+    pub cas_retries: u64,
+    pub cas_exhausted: u64,
+    pub horizon_drop: u64,
+    pub conservative_charge: u64,
+    pub ce_marked: u64,
+    pub ce_non_ect: u64,
+    pub ce_helper_err: u64,
+    pub csum_repair_drop: u64,
+    pub missing_limit_clock: u64,
+    pub flow_missing: u64,
+    pub policy_mismatch: u64,
+    pub media_mirror_hits: u64,
+    pub media_mirror_expired: u64,
+    pub media_flag_hits: u64,
+    pub media_admitted_bytes: u64,
+    pub media_rejected: u64,
+}
+
+#[cfg(feature = "user")]
+// SAFETY: repr(C) of padding-free GlobalConfig, two u64s and two u32s.
+unsafe impl aya::Pod for BankConfig {}
+#[cfg(feature = "user")]
+// SAFETY: repr(C) of two contiguous u32s with no invalid bit patterns.
+unsafe impl aya::Pod for PolicySelector {}
+#[cfg(feature = "user")]
+// SAFETY: repr(C) of a u64 followed by two u32s with no padding.
+unsafe impl aya::Pod for MediaEntry {}
+#[cfg(feature = "user")]
+// SAFETY: repr(C) of two contiguous u64 timestamps with no padding.
+unsafe impl aya::Pod for LimitClock {}
+#[cfg(feature = "user")]
+// SAFETY: repr(C) of contiguous u64 counters with no invalid bit patterns.
+unsafe impl aya::Pod for Reasons {}
+
 /// Shared EDT virtual-clock timestamps (kept minimal to avoid cross-CPU counter contention).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,8 +151,6 @@ pub struct ClientPolicy {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClientState {
-    pub dl_last_ns: u64,
-    pub ul_last_ns: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_pkts: u64,
@@ -159,7 +228,7 @@ unsafe impl aya::Pod for FlowClock {}
 // No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for ClientPolicy {}
 #[cfg(feature = "user")]
-// SAFETY: repr(C) with thirteen contiguous u64 counters and timestamps.
+// SAFETY: repr(C) with eleven contiguous u64 counters and timestamps.
 // No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for ClientState {}
 #[cfg(feature = "user")]
@@ -167,10 +236,22 @@ unsafe impl aya::Pod for ClientState {}
 // No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for GlobalState {}
 
-/// Packs `(proto, port)` into a BPF `CUSTOM_PORTS` map key.
+/// Packs `(proto, port)` into a BPF `PORT_POLICY` map key.
 #[inline(always)]
 pub fn custom_port_key(proto: u8, port: u16) -> u32 {
     ((proto as u32) << 16) | (port as u32)
+}
+
+/// Zero alone denotes unlimited. Splitting the quotient keeps even u64::MAX safe.
+#[inline(always)]
+pub fn scaled_limit(base: u64, keep_pct: u64) -> u64 {
+    if base == 0 {
+        return 0;
+    }
+    let keep = keep_pct.min(100);
+    ((base / 100) * keep + (base % 100) * keep / 100)
+        .max(1)
+        .min(base)
 }
 
 /// Computes virtual serialization time in nanoseconds for `pkt_len` bytes at `rate_bps` bytes/sec.
@@ -179,8 +260,62 @@ pub fn pkt_time_ns(pkt_len: u64, rate_bps: u64) -> u64 {
     if rate_bps == 0 {
         return 0;
     }
-    let clamped = if pkt_len > 65535 { 65535 } else { pkt_len };
-    (clamped * 1_000_000_000u64) / rate_bps
+    // __sk_buff.len includes the full GSO payload. Charge up to its u32 width,
+    // even for BIG TCP. Round up so a finite clock always advances.
+    let ns = pkt_len.min(u32::MAX as u64) * 1_000_000_000;
+    if ns == 0 {
+        0
+    } else {
+        1 + (ns - 1) / rate_bps
+    }
+}
+
+/// The BPF caller supplies the atomic operation. Host tests can inject
+/// competing writers at each attempt without approximating the datapath.
+pub mod edt {
+    use super::{pkt_time_ns, DEFAULT_BURST_HORIZON_NS};
+    pub const PASS: u32 = 0;
+    pub const SIGNAL: u32 = 1;
+    pub const HORIZON: u32 = 2;
+    pub const EXHAUSTED: u32 = 3;
+
+    /// Low two bits are the disposition, higher bits count failed CAS attempts.
+    /// The callback returns the previous clock from compare-exchange.
+    #[inline(always)]
+    pub fn reserve(
+        mut prev: u64,
+        now: u64,
+        len: u64,
+        rate: u64,
+        horizon: u64,
+        mut exchange: impl FnMut(u64, u64) -> u64,
+    ) -> u32 {
+        let delta = pkt_time_ns(len, rate);
+        let window = if horizon == 0 || horizon > 10_000_000_000 {
+            DEFAULT_BURST_HORIZON_NS
+        } else {
+            horizon
+        };
+        let ahead = delta.max(window);
+        for attempt in 0..4 {
+            let base = prev.max(now);
+            if base - now > ahead - delta || base > u64::MAX - delta {
+                return attempt * 4 + HORIZON;
+            }
+            let next = base + delta;
+            let actual = exchange(prev, next);
+            if actual == prev {
+                return attempt * 4
+                    + if next - now > (ahead / 4) * 3 + ((ahead % 4) * 3) / 4 {
+                        SIGNAL
+                    } else {
+                        PASS
+                    };
+            }
+            prev = actual;
+        }
+        4 * 4 + EXHAUSTED
+    }
 }
 
 /// Checks if a UDP or TCP port belongs to real-time competitive gaming traffic
@@ -215,6 +350,12 @@ pub fn is_gaming_port(proto: u8, port: u16) -> bool {
     is_realtime_game_port(proto, port)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum CustomPort {
+    Miss,
+    Hit,
+}
+
 /// Pure P0 fast-lane classifier shared between eBPF and host unit tests.
 #[inline(always)]
 pub fn classify_p0_packet(
@@ -223,7 +364,7 @@ pub fn classify_p0_packet(
     sport: u16,
     dport: u16,
     client_prio: u32,
-    custom_port_hit: bool,
+    custom_port: CustomPort,
 ) -> bool {
     if client_prio == PRIO_GAMING_VIP {
         return true;
@@ -232,7 +373,8 @@ pub fn classify_p0_packet(
         return true;
     }
     if proto == 17 {
-        if is_gaming_port(17, sport) || is_gaming_port(17, dport) || custom_port_hit {
+        if is_gaming_port(17, sport) || is_gaming_port(17, dport) || custom_port == CustomPort::Hit
+        {
             return true;
         }
         if payload_hint <= 320 && sport != 443 && dport != 443 {
@@ -244,7 +386,7 @@ pub fn classify_p0_packet(
         if payload_hint == 0 {
             return true;
         }
-        if is_gaming_port(6, sport) || is_gaming_port(6, dport) || custom_port_hit {
+        if is_gaming_port(6, sport) || is_gaming_port(6, dport) || custom_port == CustomPort::Hit {
             return true;
         }
     }
@@ -270,20 +412,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn map_value_sizes_match_abi_v2() {
+    fn map_value_sizes_match_abi_v3() {
         use core::mem::size_of;
+        assert_eq!(QOS_EBPF_ABI_VERSION, 3);
+        assert_eq!(size_of::<MediaEntry>(), 16);
+        assert_eq!(size_of::<BankConfig>(), 72);
+        assert_eq!(size_of::<PolicySelector>(), 8);
+        assert_eq!(size_of::<LimitClock>(), 16);
+        assert_eq!(size_of::<Reasons>(), 128);
         assert_eq!(size_of::<GlobalConfig>(), 48);
         assert_eq!(size_of::<GlobalClock>(), 32);
         assert_eq!(size_of::<FlowClock>(), 8);
         assert_eq!(size_of::<ClientPolicy>(), 24);
-        assert_eq!(size_of::<ClientState>(), 104);
+        assert_eq!(size_of::<ClientState>(), 88);
         assert_eq!(size_of::<GlobalState>(), 304);
+    }
+
+    #[test]
+    fn scaled_limit_is_finite_and_monotone() {
+        assert_eq!(scaled_limit(62_500, 85), 53_125);
+        assert_eq!(scaled_limit(1, 80), 1);
+        for base in [
+            0,
+            1,
+            62_500,
+            124_999,
+            125_000,
+            125_001,
+            1_250_000_000,
+            30_000_000_000,
+            u64::MAX,
+        ] {
+            for keep in (0..=101).chain([u64::MAX]) {
+                let exact = u128::from(base) * u128::from(keep.min(100)) / 100;
+                assert_eq!(scaled_limit(base, keep), (exact as u64).max(1).min(base));
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_cas_refreshes_without_a_blind_store() {
+        for losses in 0..=4 {
+            let mut calls = 0;
+            let mut clock = 100;
+            let code = edt::reserve(clock, 100, 1, 1_000_000_000, 10, |prev, next| {
+                assert_eq!(prev, clock);
+                assert_eq!(next, prev + 1);
+                if calls < losses {
+                    clock += 2;
+                }
+                calls += 1;
+                let actual = clock;
+                if actual == prev {
+                    clock = next;
+                }
+                actual
+            });
+            assert_eq!(code >> 2, losses);
+            assert_eq!(calls, (losses + 1).min(4));
+            if losses == 4 {
+                assert_eq!((code & 3, clock), (edt::EXHAUSTED, 108));
+            } else {
+                assert_eq!(clock, 101 + u64::from(losses) * 2);
+                assert_eq!(code & 3, edt::PASS);
+            }
+        }
+        assert_eq!(edt::reserve(0, 0, 3, 1_000_000_000, 4, |p, _| p), edt::PASS);
+        assert_eq!(
+            edt::reserve(0, 0, 4, 1_000_000_000, 4, |p, _| p),
+            edt::SIGNAL
+        );
+        assert_eq!(
+            edt::reserve(1, 0, 4, 1_000_000_000, 4, |_, _| panic!()),
+            edt::HORIZON
+        );
+        assert_eq!(edt::reserve(0, 0, 1500, 1, 4, |p, _| p), edt::SIGNAL);
     }
 
     #[test]
     fn pkt_time_ns_math_is_accurate() {
         assert_eq!(pkt_time_ns(1500, 10_000_000), 150_000);
         assert_eq!(pkt_time_ns(1500, 0), 0);
+        assert_eq!(pkt_time_ns(1, u64::MAX), 1);
+        assert_eq!(pkt_time_ns(131_072, 1), 131_072_000_000_000);
+        assert_eq!(pkt_time_ns(u64::MAX, 1), u32::MAX as u64 * 1_000_000_000);
     }
 
     #[test]
@@ -308,7 +520,14 @@ mod tests {
         let base_ns = 10_000_000_000u64;
 
         // Single UDP dport 7500 packet: classified as P0, but must NOT trigger game_active.
-        assert!(classify_p0_packet(17, 120, 50000, 7500, PRIO_NORMAL, false));
+        assert!(classify_p0_packet(
+            17,
+            120,
+            50000,
+            7500,
+            PRIO_NORMAL,
+            CustomPort::Miss
+        ));
         assert!(is_realtime_game_port(17, 7500));
         if record_game_pps_window(&mut win_sec, &mut pps, base_ns) {
             last_game_ns = base_ns;
@@ -324,7 +543,14 @@ mod tests {
         last_game_ns = 0;
         for i in 0..25u64 {
             let ts = base_ns + i * 20_000_000; // 50 pps within the same 1s window
-            assert!(classify_p0_packet(17, 120, 50000, 7500, PRIO_NORMAL, false));
+            assert!(classify_p0_packet(
+                17,
+                120,
+                50000,
+                7500,
+                PRIO_NORMAL,
+                CustomPort::Miss
+            ));
             if record_game_pps_window(&mut win_sec, &mut pps, ts) {
                 last_game_ns = ts;
             }
@@ -338,7 +564,21 @@ mod tests {
 
     #[test]
     fn tcp_small_payload_is_not_p0_fastlane() {
-        assert!(classify_p0_packet(6, 0, 50000, 443, PRIO_NORMAL, false));
-        assert!(!classify_p0_packet(6, 60, 50000, 443, PRIO_NORMAL, false));
+        assert!(classify_p0_packet(
+            6,
+            0,
+            50000,
+            443,
+            PRIO_NORMAL,
+            CustomPort::Miss
+        ));
+        assert!(!classify_p0_packet(
+            6,
+            60,
+            50000,
+            443,
+            PRIO_NORMAL,
+            CustomPort::Miss
+        ));
     }
 }

@@ -10,6 +10,8 @@ use std::{io, path::Path};
 pub struct Publication<'a> {
     pub op: &'a Operation,
     pub seq: u32,
+    pub media: (Option<u32>, &'static str),
+    pub reasons: Option<[qos_common::Reasons; 2]>,
     pub revision: u64,
     pub errors: u64,
     pub pressure: &'static str,
@@ -43,18 +45,9 @@ impl Publication<'_> {
         let sample_valid = s.rates.is_some();
         let applied = op.applied == Some(op.desired);
         let now = records::now_ms();
-        let active = v["config"]["game_active"] == true;
-        let mut floor = false;
         for (dir, key) in [("down", "dl"), ("up", "ul")] {
             let cap = v["config"][format!("{key}_rate_bps")].as_u64().unwrap_or(0);
             let eff = v["config"][format!("eff_{key}_bps")].as_u64().unwrap_or(0);
-            let keep = 100
-                - v["config"]["game_reserve_pct"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .min(50);
-            let limited = active && cap > 0 && u128::from(cap) * u128::from(keep) / 100 < 125000;
-            floor |= limited;
             let bytes = s
                 .totals
                 .map(|pair| if dir == "up" { pair.1 } else { pair.0 });
@@ -63,12 +56,8 @@ impl Publication<'_> {
                 .map(|pair| if dir == "up" { pair.1 } else { pair.0 });
             let cap_known = cap > 0 && applied;
             let source = s.source;
-            let trusted = s.actuator && !limited;
-            let media = if dir == "up" {
-                "unsupported"
-            } else {
-                "unknown"
-            };
+            let trusted = s.actuator;
+            let media = if dir == "up" { self.media.1 } else { "unknown" };
             v["directions"][dir] = json!({"counter_source":source,"coverage_state":s.coverage,"valid":sample_valid,"reason":s.reason,
                 "scope":if source=="tc"{"lan_tc"}else{"wan_device"},"counter_id":if source=="none"{None}else{Some(source)},
                 "ifindex":if source=="tc"{v["ifindex"].clone()}else{Value::Null},"path_epoch":s.path_epoch,
@@ -77,13 +66,49 @@ impl Publication<'_> {
                 "actuator":if cap>0{"tc"}else{"monitor"},"actuator_verified":trusted,
                 "requested_Bps":cap,"applied_Bps":applied.then_some(cap),"ordinary_Bps":cap_known.then_some(eff),
                 "backend":"cpu","guarantee":if cap==0{"monitor"}else if trusted{"police"}else{"unknown"},
-                "low_rate_floor_active":limited,"media":{"coverage_state":media},"native_ipv6_host":{"coverage_state":"unsupported"}});
+                "low_rate_floor_active":false,"media":{"coverage_state":media},"native_ipv6_host":{"coverage_state":"unsupported"}});
+            if let Some(rows) = self.reasons {
+                let r = rows[usize::from(dir == "up")];
+                let mut detail = json!({
+                    "cas_retries":r.cas_retries,
+                    "cas_exhausted":r.cas_exhausted,
+                    "horizon_drop":r.horizon_drop,
+                    "conservative_charge":r.conservative_charge,
+                    "ce_marked":r.ce_marked,
+                    "ce_non_ect":r.ce_non_ect,
+                    "ce_helper_err":r.ce_helper_err,
+                    "csum_repair_drop":r.csum_repair_drop,
+                    "missing_limit_clock":r.missing_limit_clock,
+                    "flow_missing":r.flow_missing,
+                    "policy_mismatch":r.policy_mismatch,
+                    "media_mirror_hits":r.media_mirror_hits,
+                    "media_mirror_expired":r.media_mirror_expired,
+                    "media_flag_hits":r.media_flag_hits,
+                    "media_admitted_bytes":r.media_admitted_bytes,
+                    "media_rejected":r.media_rejected,
+                });
+                counters(&mut detail, &[]);
+                v["directions"][dir]["reasons"] = detail;
+            }
             v["global"][format!("{key}_bps")] = json!(rate);
         }
         let ul = v["config"]["ul_rate_bps"].as_u64().unwrap_or(0);
         if v["nss_offload"].is_object() {
             v["nss_offload"]["rate_supported"] = json!(ul == 0 || ul >= 125_000);
             v["nss_offload"]["requested_Bps"] = json!(ul);
+            // A software readback cannot certify accelerated board traffic.
+            v["nss_offload"]["board_qualified"] = json!(false);
+            v["nss_offload"]["repair_required"] = json!(matches!(
+                v["nss_offload"]["reason"].as_str(),
+                Some(
+                    "uncertain"
+                        | "install_uncertain"
+                        | "cleanup_uncertain"
+                        | "qdisc_uncertain"
+                        | "marks_uncertain"
+                        | "marker_uncertain"
+                )
+            ));
         }
         if !sample_valid {
             for k in ["rx_pps", "tx_pps", "game_pps", "drop_pps"] {
@@ -125,11 +150,9 @@ impl Publication<'_> {
                 v[parent]["counters_u64"][key] = json!(n.to_string());
             }
         }
-        let degraded = v["degraded"] == true || !sample_valid || floor || self.pressure != "normal";
+        let degraded = v["degraded"] == true || !sample_valid || self.pressure != "normal";
         let reason = if !applied {
             "unverified_policy"
-        } else if floor {
-            "v2_rate_floor"
         } else if self.pressure != "normal" {
             "pressure"
         } else {
@@ -143,10 +166,10 @@ impl Publication<'_> {
             "coverage_state":s.coverage,"counter_source":s.source,"validity":{"topology":self.sync=="ok"||self.sync=="standalone",
                 "capacity":self.sync=="ok","counters":sample_valid,"links":v["degraded"]==false,"clients":v["clients_valid"]},
             "rate_revision":self.revision,"mwan_instance_id":e.map(|x|&x.instance),"mwan_applied_generation":e.map(|x|x.generation),
-            "mwan_age_ms":e.and_then(|x|self.at.checked_sub(x.sampled)),"sync_reason":self.sync,"media_generation":null,
+            "mwan_age_ms":e.and_then(|x|self.at.checked_sub(x.sampled)),"sync_reason":self.sync,"media_generation":self.media.0,
             "ecn_policy":ecn.map_or("unknown", |e| e.policy),"effective_ecn_owner":ecn.map_or("unknown", |e| e.owner),
-            "clear_ecn_effective":ecn.map(|e| e.clear),"pressure":self.pressure,"low_rate_floor_active":floor,"abi_version":2,"cas_guarantee":"unsupported",
-            "guard_upload_media":{"coverage_state":"unsupported"},"client_scope":"tc_only","export_errors":self.errors,
+            "clear_ecn_effective":ecn.map(|e| e.clear),"pressure":self.pressure,"low_rate_floor_active":false,"abi_version":qos_common::QOS_EBPF_ABI_VERSION,"cas_guarantee":"bounded_reject",
+            "guard_upload_media":{"coverage_state":self.media.1},"client_scope":"tc_only","export_errors":self.errors,
             "counters_u64":{"export_errors":self.errors.to_string(),"probe_sequence":v["probe_sequence"].as_u64().map(|n|n.to_string())}});
         if let (Some(object), Value::Object(fields)) = (v.as_object_mut(), header) {
             object.extend(fields);
@@ -203,7 +226,7 @@ impl Publication<'_> {
 mod tests {
     use super::*;
     #[test]
-    fn p1_v2_unknown_floor_and_exact_totals() {
+    fn abi_v3_no_floor_and_exact_totals() {
         let op = Operation::fixture();
         let sample = Sample {
             coverage: "partial",
@@ -215,6 +238,8 @@ mod tests {
         let report = Publication {
             op: &op,
             seq: 1,
+            reasons: None,
+            media: (None, "unknown"),
             revision: 7,
             errors: 0,
             pressure: "normal",
@@ -224,7 +249,7 @@ mod tests {
             snapshot: None,
             sync: "standalone",
         };
-        let legacy = json!({"config":{"dl_rate_bps":62500,"ul_rate_bps":0,"game_active":true,"game_reserve_pct":15,"eff_dl_bps":125000,"ecn_enabled":1},
+        let legacy = json!({"config":{"dl_rate_bps":62500,"ul_rate_bps":0,"game_active":true,"game_reserve_pct":15,"eff_dl_bps":53125,"ecn_enabled":1},
             "global":{"rx_bytes":u64::MAX,"dl_bps":0},"history":[[0,0,0,0,0]],"ifindex":4,"accepted_request":"a","policy_generation":2,
             "clients":[],"stats_interval_ms":1000,"nss_offload":{},"mwan":{}});
         let raw = report.render(&legacy.to_string()).unwrap();
@@ -233,11 +258,10 @@ mod tests {
         assert_eq!(v["ecn_policy"], "unknown");
         assert_eq!(v["effective_ecn_owner"], "unknown");
         assert!(v["clear_ecn_effective"].is_null());
-        assert_eq!(v["directions"]["down"]["low_rate_floor_active"], true);
-        assert_eq!(
-            v["directions"]["up"]["media"]["coverage_state"],
-            "unsupported"
-        );
+        assert_eq!(v["directions"]["down"]["low_rate_floor_active"], false);
+        assert_eq!(v["directions"]["up"]["media"]["coverage_state"], "unknown");
+        assert_eq!(v["abi_version"], 3);
+        assert_eq!(v["directions"]["down"]["ordinary_Bps"], 53125);
         assert_eq!(
             v["global"]["counters_u64"]["rx_bytes"],
             "18446744073709551615"
@@ -274,6 +298,6 @@ mod tests {
         }
         assert!(v["global"]["dl_bps"].is_null());
         assert_eq!(v["history"], json!([]));
-        println!("B U64_MAX preserved, invalid rate=null, empty history, v2 floor and unsupported upload media visible");
+        println!("B U64_MAX preserved, invalid rate=null, empty history, ABI v3 ordinary cap and media status visible");
     }
 }

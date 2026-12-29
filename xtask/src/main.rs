@@ -20,6 +20,7 @@ fn build_ebpf(profile: Profile) -> Result<(), String> {
         .args([
             &format!("+{toolchain}"),
             "build",
+            "--locked",
             "--config",
             "resolver.incompatible-rust-versions=\"fallback\"",
             "--target=bpfel-unknown-none",

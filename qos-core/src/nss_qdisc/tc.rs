@@ -131,185 +131,223 @@ pub(super) fn build_tc_plan(tree: &AppliedTree, p: &NssTreeParams) -> Vec<Vec<St
     cmds
 }
 
-fn run_tc(args: &[impl AsRef<std::ffi::OsStr>]) -> bool {
+mod readback;
+pub(super) use readback::Identity;
+use readback::{Node, Observed};
+use std::io::Read;
+use std::process::Stdio;
+
+fn run_tc(args: &[String]) -> bool {
     Command::new("tc")
         .args(args)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub(super) fn tc_show_qdisc(dev: &str) -> Option<String> {
-    Command::new("tc")
-        .args(["qdisc", "show", "dev", dev])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    let mut child = Command::new("tc")
+        .args(["-s", "-d", "qdisc", "show", "dev", dev])
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut text = String::new();
+    let read = child.stdout.take()?.take(32769).read_to_string(&mut text);
+    let status = child.wait().ok()?;
+    (status.success() && read.ok()? <= 32768).then_some(text)
 }
 
 pub(super) fn root_available(output: &str) -> bool {
-    // Linux-created default roots have a zero handle. Preserve explicit SQM roots.
-    output
+    let mut default = false;
+    for line in output
         .lines()
-        .filter(|line| line.split_whitespace().nth(3) == Some("root"))
-        .all(|line| line.split_whitespace().nth(2) == Some("0:") && !line.starts_with("qdisc nss"))
+        .map(str::trim)
+        .filter(|l| l.starts_with("qdisc "))
+    {
+        let words: Vec<_> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["qdisc", "clsact" | "ingress", "ffff:", "parent", ..] => {}
+            ["qdisc", "noqueue" | "pfifo_fast" | "fq_codel" | "mq" | "fq", "0:", "root", ..]
+                if !default =>
+            {
+                default = true
+            }
+            _ => return false,
+        }
+    }
+    default
 }
 
-fn matches_root(output: &str, tree: &AppliedTree) -> bool {
-    let kind = if tree.lanes { "nssprio" } else { "nsstbl" };
-    output.lines().any(|line| {
-        line.split_whitespace()
-            .take(4)
-            .eq(["qdisc", kind, "1:", "root"])
-    })
+fn observe(dev: &str) -> Option<Observed> {
+    let id = Identity::read(dev)?;
+    let text = tc_show_qdisc(dev)?;
+    if id != Identity::read(dev)? {
+        return None;
+    }
+    Observed::parse(id, &text)
+}
+
+fn plan(tree: &AppliedTree) -> Vec<Vec<String>> {
+    build_tc_plan(
+        tree,
+        &calc_nss_params(tree.ul_kbit, tree.base_mtu, tree.burst_ms),
+    )
 }
 
 pub(super) fn verify_tree(tree: &AppliedTree) -> bool {
-    tc_show_qdisc(&tree.phys_dev).is_some_and(|out| {
-        matches_root(&out, tree)
-            && out.contains("nssfq_codel 10:")
-            && out.contains("set_default")
-            && (!tree.game_prio || out.contains("nsspfifo 100:"))
-            && (!tree.lanes || out.contains("nsspfifo 20:"))
-            && out.lines().any(|l| {
-                let mut words = l.split_whitespace();
-                if words.next() != Some("qdisc")
-                    || words.next() != Some("nsstbl")
-                    || words.next() != Some(if tree.lanes { "3:" } else { "1:" })
-                {
-                    return false;
-                }
-                let Some(rate) = words.skip_while(|w| *w != "rate").nth(1) else {
-                    return false;
-                };
-                let rate = rate.to_ascii_lowercase();
-                rate.strip_suffix("kbit")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    == Some(tree.ul_kbit)
-                    || rate
-                        .strip_suffix("mbit")
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .and_then(|v| v.checked_mul(1000))
-                        == Some(tree.ul_kbit)
-            })
-    })
+    let Some(expected) = Observed::from_plan(&tree.identity, &plan(tree)) else {
+        return false;
+    };
+    observe(&tree.phys_dev).as_ref() == Some(&expected)
+}
+
+// Never infer ownership from a matching root handle. Only the manager that
+// successfully added this exact, same-boot hierarchy holds its AppliedTree.
+fn remove_owned(tree: &AppliedTree, owned: &[Vec<String>]) -> bool {
+    let dev = &tree.phys_dev;
+    let Some(expected) = Observed::from_plan(&tree.identity, owned) else {
+        return false;
+    };
+    if owned.is_empty() || observe(dev).as_ref() != Some(&expected) {
+        return false;
+    }
+    run_tc(&["qdisc", "del", "dev", dev, "root", "handle", "1:"].map(String::from))
+        && tc_show_qdisc(dev).is_some_and(|s| root_available(&s))
+        && Identity::read(dev).as_ref() == Some(&tree.identity)
 }
 
 pub(super) fn remove_tree(tree: &AppliedTree) -> bool {
-    // Another service may have taken over since installation.
-    if tc_show_qdisc(&tree.phys_dev).is_some_and(|out| matches_root(&out, tree))
-        && run_tc(&[
-            "qdisc",
-            "del",
-            "dev",
-            &tree.phys_dev,
-            "root",
-            "handle",
-            "1:",
-        ])
-    {
-        return true;
-    }
-    eprintln!(
-        "[qos-core] cannot verify or remove NSS root on {}",
-        tree.phys_dev
-    );
-    false
+    remove_owned(tree, &plan(tree))
 }
 
-pub(super) fn apply_and_verify_tc_plan(tree: &AppliedTree, plan: &[Vec<String>]) -> bool {
-    // Never delete a root before the first add. A competing owner must make add fail.
-    for (i, cmd) in plan.iter().enumerate() {
-        let refs: Vec<_> = cmd.iter().map(String::as_str).collect();
-        if !run_tc(&refs) {
-            if i != 0 {
-                remove_tree(tree);
+pub(super) fn install(tree: &AppliedTree) -> bool {
+    if !tc_show_qdisc(&tree.phys_dev).is_some_and(|s| root_available(&s)) {
+        return false;
+    }
+    let cmds = plan(tree);
+    for (i, cmd) in cmds.iter().enumerate() {
+        if Identity::read(&tree.phys_dev).as_ref() != Some(&tree.identity) {
+            return false;
+        }
+        if i > 0
+            && !Observed::from_plan(&tree.identity, &cmds[..i])
+                .is_some_and(|prior| observe(&tree.phys_dev) == Some(prior))
+        {
+            return false;
+        }
+        if !run_tc(cmd) {
+            if i > 0 && !remove_owned(tree, &cmds[..i]) {
+                eprintln!("[qos-core] NSS partial install uncertain, manual inspection required");
             }
             return false;
         }
     }
-    if tc_show_qdisc(&tree.phys_dev).is_some_and(|out| {
-        matches_root(&out, tree) && out.contains("nssfq_codel 10:") && out.contains("set_default")
-    }) {
-        return true;
+    verify_tree(tree)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Update {
+    Applied,
+    Restored,
+    Foreign,
+    Uncertain,
+}
+
+struct Change {
+    before: Vec<String>,
+    after: Vec<String>,
+    snapshot: Observed,
+}
+
+// Compare every command, including derived burst, DRR quantum and queue
+// limits. Rollback uses the full original command, never guessed defaults.
+fn changes(old: &AppliedTree, next: &AppliedTree, mut current: Observed) -> Option<Vec<Change>> {
+    if old.phys_dev != next.phys_dev
+        || old.identity != next.identity
+        || old.lanes != next.lanes
+        || old.game_prio != next.game_prio
+        || old.base_mtu != next.base_mtu
+        || old.burst_ms != next.burst_ms
+        || old.ul_kbit == next.ul_kbit
+        || next.ul_kbit < 1000
+    {
+        return None;
     }
-    remove_tree(tree);
-    false
+    let mut steps = Vec::new();
+    for (mut before, mut after) in plan(old).into_iter().zip(plan(next)) {
+        if before == after {
+            continue;
+        }
+        let node = Node::command(&after)?;
+        if !matches!(node.kind.as_str(), "nsstbl" | "nssfq_codel") {
+            return None;
+        }
+        current.nodes.insert(after[5].clone(), node);
+        before[1] = "change".into();
+        after[1] = "change".into();
+        steps.push(Change {
+            before,
+            after,
+            snapshot: current.clone(),
+        });
+    }
+    (Observed::from_plan(&next.identity, &plan(next))? == current).then_some(steps)
+}
+
+fn transaction(
+    old: &AppliedTree,
+    next: &AppliedTree,
+    mut read: impl FnMut() -> Option<Observed>,
+    mut run: impl FnMut(&[String]) -> bool,
+) -> Update {
+    let Some(saved) = Observed::from_plan(&old.identity, &plan(old)) else {
+        return Update::Uncertain;
+    };
+    if read().as_ref() != Some(&saved) {
+        return Update::Foreign;
+    }
+    let Some(steps) = changes(old, next, saved.clone()) else {
+        return Update::Foreign;
+    };
+    let expected = |done: usize| {
+        if done == 0 {
+            &saved
+        } else {
+            &steps[done - 1].snapshot
+        }
+    };
+    for (i, step) in steps.iter().enumerate() {
+        if read().as_ref() != Some(expected(i)) {
+            return Update::Uncertain;
+        }
+        let success = run(&step.after);
+        let actual = read();
+        let done = if actual.as_ref() == Some(&step.snapshot) {
+            if success {
+                continue;
+            }
+            i + 1
+        } else if actual.as_ref() == Some(expected(i)) {
+            i
+        } else {
+            // Neither an old nor a newly written fingerprint is ours.
+            return Update::Uncertain;
+        };
+        for j in (0..done).rev() {
+            if read().as_ref() != Some(expected(j + 1))
+                || !run(&steps[j].before)
+                || read().as_ref() != Some(expected(j))
+            {
+                return Update::Uncertain;
+            }
+        }
+        return Update::Restored;
+    }
+    Update::Applied
+}
+
+pub(super) fn change_rate(old: &AppliedTree, next: &AppliedTree) -> Update {
+    transaction(old, next, || observe(&old.phys_dev), run_tc)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_external_roots_even_after_device_switch() {
-        let tree = AppliedTree {
-            phys_dev: "wan".into(),
-            lanes: false,
-            game_prio: false,
-            ul_kbit: 10_000,
-            burst_ms: 30,
-        };
-        assert!(root_available(
-            "qdisc noqueue 0: root refcnt 2\nqdisc clsact ffff: parent ffff:fff1"
-        ));
-        for root in [
-            "qdisc cake 8001: root",
-            "qdisc nsstbl 2: root",
-            "qdisc nssprio 1: root",
-        ] {
-            assert!(!root_available(root));
-            assert!(!matches_root(root, &tree));
-        }
-        assert!(matches_root("qdisc nsstbl 1: root refcnt 2", &tree));
-    }
-
-    #[test]
-    fn calculates_safe_nss_shaper_parameters() {
-        let p30 = calc_nss_params(30_000, 1500, 20);
-        assert_eq!(p30.mtu, 1522);
-        assert!(p30.burst >= p30.mtu * 2);
-        assert_eq!(p30.burst % p30.mtu, 0);
-        assert_eq!(p30.limit, 246); // 30000*125*100/1000/1522 = 246
-        assert_eq!(p30.quantum, (1522 / 5) + 1);
-
-        let p200 = calc_nss_params(200_000, 1500, 20);
-        assert_eq!(p200.quantum, 1522);
-        assert!(p200.limit >= NSS_LIMIT_MIN && p200.limit <= NSS_LIMIT_CAP);
-    }
-
-    #[test]
-    fn builds_dsa_lanes_plan_with_default_leaf_before_shaper() {
-        let p = calc_nss_params(30_000, 1500, 20);
-        let tree = AppliedTree {
-            phys_dev: "eth0".into(),
-            lanes: true,
-            game_prio: true,
-            ul_kbit: 30_000,
-            burst_ms: 20,
-        };
-        let plan = build_tc_plan(&tree, &p);
-        assert_eq!(plan.len(), 6);
-        assert!(plan[0].contains(&"nssprio".to_string()));
-        // Critical invariant: default unshaped LAN band (20: set_default) is installed BEFORE nsstbl
-        assert!(plan[1].contains(&"20:".to_string()));
-        assert!(plan[1].contains(&"set_default".to_string()));
-        assert!(plan[2].contains(&"nsstbl".to_string()));
-        assert!(plan[4].contains(&"nssfq_codel".to_string()));
-        assert!(plan[5].contains(&"100:".to_string()));
-
-        let direct = build_tc_plan(
-            &AppliedTree {
-                phys_dev: "wan".into(),
-                lanes: false,
-                game_prio: false,
-                ..tree
-            },
-            &p,
-        );
-        assert_eq!(direct.len(), 2);
-        assert!(direct[0].contains(&"nsstbl".to_string()));
-        assert!(direct[1].contains(&"set_default".to_string()));
-    }
-}
+mod tests;

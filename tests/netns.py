@@ -79,7 +79,8 @@ def probe(daemon, folder, baseline):
             assert record["ready"] and all(record["checks"].values())
         if name == "qos_stats":
             assert record["config"]["dl_rate_bps"] == 1543750 and record["schema_version"] == 2
-            assert record["directions"]["up"]["media"]["coverage_state"] == "unsupported"
+            assert record["directions"]["up"]["media"]["coverage_state"] == "unknown"
+            assert record["abi_version"] == 3 and not record["low_rate_floor_active"]
             print("sample", record["coverage_state"], record["global"]["dl_bps"], record["reason"])
 
     def receipt():
@@ -87,23 +88,32 @@ def probe(daemon, folder, baseline):
 
     ids = owned(pid, "map_id")
     maps = {m["name"]: str(m["id"]) for m in bpf("map", "show") if m["id"] in ids}
-    for name, slot in [("GLOBAL_CFG", 0), ("CLIENT_POLICY", 0), ("CUSTOM_PORTS", 0),
-                       ("OPT_FLAGS", 0), ("FLOW_CAP", 0), ("FLOW_CAP", 1)]:
-        target = maps[name]
+    def active():
+        selector, = bpf("map", "dump", "id", maps["POLICY_SELECTOR"])
+        raw = bytes(int(x, 16) for x in selector["value"])
+        return int.from_bytes(raw[:4], "little"), int.from_bytes(raw[4:], "little")
+
+    # FLOW_CAP directions and media_generation live in the same scalar snapshot.
+    for name, offset in [("GLOBAL_CFG", 0), ("CLIENT_POLICY", 0), ("PORT_POLICY", 0),
+                         ("GLOBAL_CFG", 48), ("GLOBAL_CFG", 56), ("GLOBAL_CFG", 64)]:
+        generation, bank = active()
+        target = maps[f"{name}_{bank}"]
         before = bpf("map", "dump", "id", target)
-        key = before[slot]["key"]
-        if name in ("CLIENT_POLICY", "CUSTOM_PORTS"):
+        key = before[0]["key"]
+        if name in ("CLIENT_POLICY", "PORT_POLICY"):
             run("bpftool", "map", "delete", "id", target, "key", *key)
         else:
-            value = before[slot]["value"].copy()
-            value[0] = str(int(value[0], 16) ^ 1)
+            value = before[0]["value"].copy()
+            value[offset] = str(int(value[offset], 16) ^ 1)
             run("bpftool", "map", "update", "id", target, "key", *key, "value", *value)
         previous = receipt()["desired_generation"]
         os.kill(pid, 1)
         wait_for(lambda: receipt()["desired_generation"] > previous and receipt()["phase"] == "failed")
         assert receipt()["applied_generation"] == 1 and not receipt()["ready"]
-        assert bpf("map", "dump", "id", target) == before
-        print(name, slot, "detected and restored")
+        wait_for(lambda: active()[0] > generation)
+        assert active()[1] != bank
+        assert bpf("map", "dump", "id", maps[f"{name}_{active()[1]}"]) == before
+        print(name, offset, "detected and restored through verified bank switch")
     policy = folder / "policy.conf"
     policy.write_text(policy.read_text().replace("a" * 32, "b" * 32))
     os.kill(pid, 1)
@@ -226,7 +236,10 @@ def main():
         if os.readlink("/proc/self/ns/" + ns) == os.readlink("/proc/1/ns/" + ns):
             sys.exit("isolated network and mount namespaces required")
     run("mount", "-t", "sysfs", "sys", "/sys")
-    run("mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs", "/tmp")
+    if scratch := os.environ.get("QOS_TEST_TMP"):
+        run("mount", "--bind", scratch, "/tmp")
+    else:
+        run("mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs", "/tmp")
     os.umask(0o077)
     folder = Path("/tmp/campus-qos")
     folder.mkdir(mode=0o700)

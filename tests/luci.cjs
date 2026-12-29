@@ -30,7 +30,43 @@ const window = {
 };
 const api = new Function('rpc', 'window', '_',
     ui.split('return view.extend(')[0] +
-    'return { applyCaps, confirmUpload, canonicalHost, validateReflectors, validatePorts, validateRate, fmtRate, fmtBytes };')(rpc, window, s => s);
+    'return { applyCaps, confirmUpload, canonicalHost, validateReflectors, validatePorts, validateRate, fmtRate, fmtBytes, renderOffloadStatus };')(rpc, window, s => s);
+const pill = {style: {}, lastChild: {}};
+const note = {style: {}};
+const ppe = {
+  backend: 'qca_ppe',
+  hw_prio_active: true,
+  fastlane: true,
+  reason: 'ok',
+};
+const shaped = {
+  qdisc_active: true,
+  verified: true,
+  reason: 'ok',
+  ul_kbit: 12345,
+  shaper_dev: 'wan',
+};
+for (const [snapshot, state, caption, detail] of [
+  [{...ppe, ...shaped}, 'ok', '高通 PPE 上行队列已核验', 'wan ↑12.345 Mbps'],
+  [ppe, 'info', '高通 PPE 队列映射', '游戏/VIP 0:9，媒体 0:5'],
+  [{...ppe, backend: 'mtk_ppe', fastlane: false}, 'info', '联发科 MTK PPE', '媒体 0:5'],
+  [{...shaped, ecm_active: true}, 'ok', '高通 NSS/ECM 上行队列已核验', '物理口直连'],
+  [{...shaped, reason: 'tags_uncertain'}, 'warn', '未核验', 'TC'],
+  [{...ppe, reason: 'foreign_root'}, 'warn', 'foreign_root', '媒体 0:5'],
+]) {
+  api.renderOffloadStatus({nss_offload: snapshot}, pill, note);
+  assert.equal(pill.className, `cq-pill ${state}`);
+  assert.ok(pill.lastChild.textContent.includes(caption));
+  assert.ok(note.textContent.includes(detail));
+  assert.equal(pill.title, note.textContent);
+  if (snapshot.fastlane === false) {
+    assert.ok(!note.textContent.includes('0:9'));
+  }
+}
+api.renderOffloadStatus({}, pill, note);
+assert.equal(pill.style.display, 'none');
+assert.equal(note.textContent, '');
+console.log('LuCI NSS/PPE shaping, priority, uncertainty and reset PASS');
 assert.equal(api.canonicalHost('192.0.2.1'), true);
 for (const ip of ['192.0.2.1/32', '192.0.2.1/24', '192.0.2.1/255.255.255.255',
   '192.0.02.1', '::1', '00:11:22:33:44:55', '0.0.0.256', '1.2.3.4\n']) {
@@ -82,7 +118,10 @@ const source = backend
     .replace("import { readfile, popen, access, stat, open } from 'fs';", "import { popen } from 'fs';")
     .replace("import { cursor } from 'uci';", setup)
     .replace("return { 'luci.campusqos': methods };", 'const payloads = ' + JSON.stringify(payloads) + ';\n' + checks);
-const result = spawnSync('ucode', ['-'], { input: source, encoding: 'utf8' });
+const options = { input: source, encoding: 'utf8' };
+const result = process.platform === 'win32' && process.env.UCODE_WSL
+    ? spawnSync('wsl.exe', ['--exec', process.env.UCODE_WSL, '-'], options)
+    : spawnSync('ucode', ['-'], options);
 if (result.error) throw result.error;
 process.stdout.write(result.stdout);
 process.stderr.write(result.stderr);

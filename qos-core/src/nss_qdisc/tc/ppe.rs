@@ -1,7 +1,7 @@
 //! QCA PPE attaches to the DSA user port. Its ordinary Linux TBF and
 //! optional RED child are intentionally separate from the NSS firmware tree.
-use super::{root_available, run_tc, tc_show_qdisc, MAX_BURST_BYTES};
-use crate::nss_qdisc::read_sysfs_u64;
+use super::{readback::number, root_available, run_tc, tc_show_qdisc, Identity, MAX_BURST_BYTES};
+
 const PPE_MIN_BURST_BYTES: u32 = 16_000;
 const PPE_LIMIT_MIN_BYTES: u64 = 65_536;
 const PPE_LIMIT_MAX_BYTES: u64 = 1_048_576;
@@ -19,11 +19,13 @@ pub(in crate::nss_qdisc) fn calc_ppe_params(
     base_mtu: u32,
     burst_ms: u64,
 ) -> PpeTreeParams {
-    let min_burst = (base_mtu.max(1500).saturating_mul(2)).max(PPE_MIN_BURST_BYTES) as u64;
+    let min_burst = base_mtu
+        .saturating_mul(2)
+        .clamp(PPE_MIN_BURST_BYTES, MAX_BURST_BYTES);
     let raw_burst = rate_kbit
         .saturating_mul(burst_ms.clamp(5, 200))
         .saturating_div(8);
-    let burst = raw_burst.clamp(min_burst, MAX_BURST_BYTES as u64) as u32;
+    let burst = raw_burst.clamp(u64::from(min_burst), u64::from(MAX_BURST_BYTES)) as u32;
     let limit = rate_kbit
         .saturating_mul(125)
         .saturating_mul(100)
@@ -90,10 +92,6 @@ fn matches_ppe_root(output: &str) -> bool {
     })
 }
 
-fn ifindex(dev: &str) -> Option<u64> {
-    read_sysfs_u64(&format!("/sys/class/net/{dev}/ifindex")).filter(|n| *n != 0)
-}
-
 fn fingerprint(text: &str, rate: u64) -> Option<String> {
     if !matches_ppe_root(text) {
         return None;
@@ -108,16 +106,8 @@ fn fingerprint(text: &str, rate: u64) -> Option<String> {
         let fields: Vec<_> = line.split_whitespace().collect();
         match fields.as_slice() {
             ["qdisc", "tbf", "1:", "root", opts @ ..] if root.is_none() => {
-                let raw = opts.windows(2).find(|v| v[0] == "rate")?[1].to_ascii_lowercase();
-                let bits = ["kbit", "mbit", "gbit", "bit"]
-                    .into_iter()
-                    .zip([1000, 1_000_000, 1_000_000_000, 1])
-                    .find_map(|(unit, factor)| {
-                        raw.strip_suffix(unit)?
-                            .parse::<u64>()
-                            .ok()?
-                            .checked_mul(factor)
-                    })?;
+                let raw = opts.windows(2).find(|v| v[0] == "rate")?[1];
+                let bits = number("rate", raw)?;
                 if bits != rate.checked_mul(1000)? {
                     return None;
                 }
@@ -134,21 +124,21 @@ fn fingerprint(text: &str, rate: u64) -> Option<String> {
 pub(in crate::nss_qdisc) struct Tree {
     pub(in crate::nss_qdisc) dev: String,
     pub(in crate::nss_qdisc) params: PpeTreeParams,
-    index: u64,
+    identity: Identity,
     saved: String,
 }
 
 impl Tree {
     pub(in crate::nss_qdisc) fn install(dev: &str, params: PpeTreeParams) -> Option<Self> {
-        let index = ifindex(dev)?;
+        let identity = Identity::read(dev)?;
         if !root_available(&tc_show_qdisc(dev)?)
-            || ifindex(dev)? != index
+            || Identity::read(dev)? != identity
             || !run_tc(&build_ppe_root_cmd(dev, &params))
         {
             return None;
         }
         let root = fingerprint(&tc_show_qdisc(dev)?, params.rate_kbit)?;
-        if ifindex(dev)? != index || !root.ends_with('\n') {
+        if Identity::read(dev)? != identity || !root.ends_with('\n') {
             return None;
         }
         // RED is optional on older drivers. A verified TBF still enforces the upload cap.
@@ -156,31 +146,31 @@ impl Tree {
             eprintln!("[qos-core] optional PPE WRED unavailable on {dev}, retaining TBF");
         }
         let saved = fingerprint(&tc_show_qdisc(dev)?, params.rate_kbit)?;
-        if ifindex(dev)? != index || !saved.starts_with(&root) {
+        if Identity::read(dev)? != identity || !saved.starts_with(&root) {
             return None;
         }
         Some(Self {
             dev: dev.to_owned(),
             params,
-            index,
+            identity,
             saved,
         })
     }
 
     pub(in crate::nss_qdisc) fn verified(&self) -> bool {
-        ifindex(&self.dev) == Some(self.index)
+        Identity::read(&self.dev).as_ref() == Some(&self.identity)
             && tc_show_qdisc(&self.dev)
                 .and_then(|s| fingerprint(&s, self.params.rate_kbit))
                 .as_ref()
                 == Some(&self.saved)
-            && ifindex(&self.dev) == Some(self.index)
+            && Identity::read(&self.dev).as_ref() == Some(&self.identity)
     }
 
     pub(in crate::nss_qdisc) fn remove(&self) -> bool {
         self.verified()
             && run_tc(&["qdisc", "del", "dev", &self.dev, "root", "handle", "1:"].map(String::from))
             && tc_show_qdisc(&self.dev).is_some_and(|s| root_available(&s))
-            && ifindex(&self.dev) == Some(self.index)
+            && Identity::read(&self.dev).as_ref() == Some(&self.identity)
     }
 }
 
@@ -193,6 +183,7 @@ mod tests {
         let tbf = "qdisc tbf 1: root refcnt 2 rate 50Mbit burst 125000b/1";
         let both = format!("{tbf}\n Sent 20 bytes\nqdisc red 10: parent 1:1 limit 192Kb");
         assert!(fingerprint(tbf, 50_000).is_some());
+        assert!(fingerprint(&tbf.replace("50Mbit", "12.345Mbit"), 12_345).is_some());
         assert!(fingerprint(&both, 50_000).is_some());
         assert!(fingerprint(&both, 51_000).is_none());
         assert!(fingerprint(&both.replace("1:1", "1:2"), 50_000).is_none());
@@ -206,6 +197,10 @@ mod tests {
         assert_eq!(p.burst, 125_000);
         assert!(p.limit >= PPE_LIMIT_MIN_BYTES as u32 && p.limit <= PPE_LIMIT_MAX_BYTES as u32);
 
+        assert_eq!(
+            calc_ppe_params(u64::MAX, u32::MAX, 200).burst,
+            MAX_BURST_BYTES
+        );
         let root_cmd = build_ppe_root_cmd("wan", &p);
         assert!(root_cmd.contains(&"tbf".to_string()));
         assert!(root_cmd.contains(&"50000kbit".to_string()));

@@ -1,6 +1,5 @@
 use qos_common::{is_gaming_port, ClientPolicy, PRIO_GAMING_VIP};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
@@ -59,164 +58,129 @@ pub(super) fn extract_fastlane_selectors(
     )
 }
 
-pub(super) fn render_nft_ruleset(m: &AppliedMarks) -> String {
-    let mut s = String::with_capacity(1024);
-    let _ = writeln!(s, "table inet {NFT_TABLE}");
-    let _ = writeln!(s, "delete table inet {NFT_TABLE}");
-    let _ = writeln!(s, "table inet {NFT_TABLE} {{");
-    let _ = writeln!(s, "    chain egress_lanes {{");
-    let _ = writeln!(
-        s,
-        "        type filter hook forward priority mangle - 1; policy accept;"
-    );
-
-    let oif_set: String = m
-        .wan_devs
-        .iter()
-        .map(|d| format!("\"{d}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    if !oif_set.is_empty() {
-        if m.lanes {
-            let _ = writeln!(s, "        oifname {{ {oif_set} }} meta priority set 10:0");
-        }
-        if m.game_prio {
-            // Fast-lane (100:0, low nibble 0 for ath11k TID safety): strictly flow-invariant
-            // selectors (ICMP, DSCP EF/CS5/CS6, real-time game/DNS/VoIP ports, VIP clients).
-            // NOTE: Never match pure TCP ACKs here — ECM latches skb->priority on the 3-way
-            // handshake ACK into flow_qos_tag, which would misclassify bulk TCP uploads into
-            // the 100:0 gaming fast lane. nssfq_codel's sparse-flow DRR already prioritizes
-            // download ACK streams ahead of bulk upload flows safely.
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} ip protocol icmp meta priority set 100:0"
-            );
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} ip dscp {{ ef, cs5, cs6 }} meta priority set 100:0"
-            );
-            let mut udp_expr = String::from(
-                "53, 3478-3479, 5000-5500, 7000-9000, 10000-10100, 17000-18000, 20000-22100, 27000-27200",
-            );
-            for &p in &m.custom_udp_ports {
-                if !is_gaming_port(17, p) {
-                    let _ = write!(udp_expr, ", {p}");
-                }
-            }
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} udp dport {{ {udp_expr} }} meta priority set 100:0"
-            );
-            let mut tcp_expr = String::from("2099, 5222, 5223, 8393-8400, 10012, 14000");
-            for &p in &m.custom_tcp_ports {
-                if !is_gaming_port(6, p) {
-                    let _ = write!(tcp_expr, ", {p}");
-                }
-            }
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} tcp dport {{ {tcp_expr} }} meta priority set 100:0"
-            );
-            if !m.vip_ips.is_empty() {
-                let ip_set: String = m
-                    .vip_ips
-                    .iter()
-                    .map(|ip| ip.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(
-                    s,
-                    "        oifname {{ {oif_set} }} ip saddr {{ {ip_set} }} meta priority set 100:0"
-                );
-            }
+fn port_set(defaults: &str, protocol: u8, custom: &[u16]) -> String {
+    let mut ports = defaults.to_owned();
+    for &port in custom {
+        if !is_gaming_port(protocol, port) {
+            ports.push_str(", ");
+            ports.push_str(&port.to_string());
         }
     }
-
-    let _ = writeln!(s, "    }}");
-    let _ = writeln!(s, "}}");
-    s
+    ports
 }
 
-/// Renders `table inet campusqos_hw` at `forward priority filter + 2` (after CampusGuard
-/// `forward_guard` at `filter - 5` and before `forward_offload` at `filter + 5`) so
-/// `qca_ppe_flow_offload` and `mtk_ppe_offload` carry `FLOW_ACTION_PRIORITY` into HW queues.
-pub(super) fn render_hw_prio_ruleset(m: &HwPriorityMarks) -> String {
-    let mut s = String::with_capacity(1024);
-    let _ = writeln!(s, "table inet {HW_NFT_TABLE}");
-    let _ = writeln!(s, "delete table inet {HW_NFT_TABLE}");
-    let _ = writeln!(s, "table inet {HW_NFT_TABLE} {{");
-    let _ = writeln!(s, "    chain forward_prio {{");
-    let _ = writeln!(
-        s,
-        "        type filter hook forward priority filter + 2; policy accept;"
+// Match the same flow-invariant selectors on both backends. ECM latches
+// the handshake priority, so a pure TCP ACK must never select a fast lane.
+fn gaming_rules(
+    rules: &mut String,
+    oif: &str,
+    priority: &str,
+    vip_ips: &[Ipv4Addr],
+    custom_udp_ports: &[u16],
+    custom_tcp_ports: &[u16],
+) {
+    let mut add = |selector: &str| {
+        rules.push_str(&format!(
+            "        {oif} {selector} meta priority set {priority}\n"
+        ));
+    };
+    add("ip protocol icmp");
+    add("ip dscp { ef, cs5, cs6 }");
+    let udp = port_set(
+        "53, 3478-3479, 5000-5500, 7000-9000, 10000-10100, 17000-18000, 20000-22100, 27000-27200",
+        17,
+        custom_udp_ports,
     );
+    let tcp = port_set(
+        "2099, 5222, 5223, 8393-8400, 10012, 14000",
+        6,
+        custom_tcp_ports,
+    );
+    add(&format!("udp dport {{ {udp} }}"));
+    add(&format!("tcp dport {{ {tcp} }}"));
+    if !vip_ips.is_empty() {
+        let ips = vip_ips
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        add(&format!("ip saddr {{ {ips} }}"));
+    }
+}
 
-    let oif_set: String = m
-        .wan_devs
-        .iter()
-        .map(|d| format!("\"{d}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+fn render_table(
+    table: &str,
+    chain: &str,
+    priority: &str,
+    devices: &[String],
+    emit: impl FnOnce(&mut String, &str),
+) -> String {
+    let mut rules = format!(
+        "table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n    chain {chain} {{\n        type filter hook forward priority {priority}; policy accept;\n"
+    );
+    if !devices.is_empty() {
+        let names = devices
+            .iter()
+            .map(|d| format!("\"{d}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        emit(&mut rules, &format!("oifname {{ {names} }}"));
+    }
+    rules.push_str("    }\n}\n");
+    rules
+}
 
-    if !oif_set.is_empty() {
-        // Middle strict band (0:5) for CampusGuard-marked live/media CDN flows.
-        if m.live_media {
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} meta mark & 0x01000000 != 0 meta priority set 0:5"
-            );
-        }
-        // Top strict band (0:9, <= PPE_QOS_MAX_PRI=11) for flow-invariant gaming/VIP selectors.
-        if m.game_prio {
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} ip protocol icmp meta priority set 0:9"
-            );
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} ip dscp {{ ef, cs5, cs6 }} meta priority set 0:9"
-            );
-            let mut udp_expr = String::from(
-                "53, 3478-3479, 5000-5500, 7000-9000, 10000-10100, 17000-18000, 20000-22100, 27000-27200",
-            );
-            for &p in &m.custom_udp_ports {
-                if !is_gaming_port(17, p) {
-                    let _ = write!(udp_expr, ", {p}");
-                }
+pub(super) fn render_nft_ruleset(m: &AppliedMarks) -> String {
+    render_table(
+        NFT_TABLE,
+        "egress_lanes",
+        "mangle - 1",
+        &m.wan_devs,
+        |rules, oif| {
+            if m.lanes {
+                rules.push_str(&format!("        {oif} meta priority set 10:0\n"));
             }
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} udp dport {{ {udp_expr} }} meta priority set 0:9"
-            );
-            let mut tcp_expr = String::from("2099, 5222, 5223, 8393-8400, 10012, 14000");
-            for &p in &m.custom_tcp_ports {
-                if !is_gaming_port(6, p) {
-                    let _ = write!(tcp_expr, ", {p}");
-                }
-            }
-            let _ = writeln!(
-                s,
-                "        oifname {{ {oif_set} }} tcp dport {{ {tcp_expr} }} meta priority set 0:9"
-            );
-            if !m.vip_ips.is_empty() {
-                let ip_set: String = m
-                    .vip_ips
-                    .iter()
-                    .map(|ip| ip.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(
-                    s,
-                    "        oifname {{ {oif_set} }} ip saddr {{ {ip_set} }} meta priority set 0:9"
+            if m.game_prio {
+                gaming_rules(
+                    rules,
+                    oif,
+                    "100:0",
+                    &m.vip_ips,
+                    &m.custom_udp_ports,
+                    &m.custom_tcp_ports,
                 );
             }
-        }
-    }
+        },
+    )
+}
 
-    let _ = writeln!(s, "    }}");
-    let _ = writeln!(s, "}}");
-    s
+/// Run after Guard (-5) and before flowtable admission (+5). Only read
+/// packet mark bit 24. Priority lives in skb->priority, never in skb/ct marks.
+/// The game rule runs last so it wins over live media for overlapping flows.
+pub(super) fn render_hw_prio_ruleset(m: &HwPriorityMarks) -> String {
+    render_table(
+        HW_NFT_TABLE,
+        "forward_prio",
+        "filter + 2",
+        &m.wan_devs,
+        |rules, oif| {
+            if m.live_media {
+                rules.push_str(&format!(
+                    "        {oif} meta mark & 0x01000000 != 0 meta priority set 0:5\n"
+                ));
+            }
+            if m.game_prio {
+                gaming_rules(
+                    rules,
+                    oif,
+                    "0:9",
+                    &m.vip_ips,
+                    &m.custom_udp_ports,
+                    &m.custom_tcp_ports,
+                );
+            }
+        },
+    )
 }
 
 pub(super) fn apply_nft_ruleset(ruleset: &str) -> bool {

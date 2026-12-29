@@ -7,7 +7,7 @@ use super::{
         apply_nft_ruleset, drop_hw_nft_table, extract_fastlane_selectors, render_hw_prio_ruleset,
         HwPriorityMarks,
     },
-    read_iface_mtu,
+    read_iface_mtu, shared_mtu,
     tc::{
         ppe::{calc_ppe_params, Tree},
         root_available, tc_show_qdisc,
@@ -94,7 +94,8 @@ impl Ppe {
         if !schedule.ready(now, &dev) {
             return Err("backoff");
         }
-        let mtu = read_iface_mtu(&wan_devs[0]).ok_or("mtu_conflict")?;
+        let mtu =
+            shared_mtu(wan_devs.iter().map(|dev| read_iface_mtu(dev))).ok_or("mtu_conflict")?;
         let params = calc_ppe_params(rate, mtu, policy.global.burst_horizon_ns / 1_000_000);
         let previous = self.tree.as_ref();
         if previous.is_some_and(|t| t.dev == dev && t.params == params) {

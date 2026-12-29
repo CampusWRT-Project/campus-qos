@@ -50,7 +50,7 @@ define Package/campus-qos/description
   Rust + Aya eBPF QoS engine for OpenWrt. Provides
   EDT virtual-clock shaping on br-lan (pre-NAT), automatic Gaming/Voice/ACK
   fast-lane with dynamic headroom reservation, per-IP rate caps, live tmpfs
-  telemetry, and optional NSS upload shaping.
+  telemetry, optional NSS or QCA PPE upload shaping, and PPE priority lanes.
 endef
 
 define Package/campus-qos/conffiles
@@ -58,9 +58,11 @@ define Package/campus-qos/conffiles
 endef
 
 define Build/Prepare
-	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(QOS_SRC_DIR)/Cargo.toml $(QOS_SRC_DIR)/Cargo.lock $(PKG_BUILD_DIR)/
-	$(CP) $(QOS_SRC_DIR)/qos-common $(QOS_SRC_DIR)/qos-core $(QOS_SRC_DIR)/xtask $(PKG_BUILD_DIR)/
+	mkdir -p "$(PKG_BUILD_DIR)"
+	$(CP) "$(QOS_SRC_DIR)/Cargo.toml" "$(QOS_SRC_DIR)/Cargo.lock" \
+		"$(PKG_BUILD_DIR)/"
+	$(CP) "$(QOS_SRC_DIR)/qos-common" "$(QOS_SRC_DIR)/qos-core" \
+		"$(QOS_SRC_DIR)/xtask" "$(PKG_BUILD_DIR)/"
 endef
 
 define Build/Compile
@@ -68,11 +70,12 @@ define Build/Compile
 endef
 
 define Package/campus-qos/install
-	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/lib/campus-qos $(1)/etc/config $(1)/etc/init.d
-	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/qos-core $(1)/usr/bin/qos-core
-	$(INSTALL_DATA) ./files/qos-ebpf $(1)/usr/lib/campus-qos/qos-ebpf
-	$(INSTALL_CONF) ./files/campusqos.config $(1)/etc/config/campusqos
-	$(INSTALL_BIN) ./files/campusqos.init $(1)/etc/init.d/campusqos
+	$(INSTALL_DIR) "$(1)/usr/bin" "$(1)/usr/lib/campus-qos" \
+		"$(1)/etc/config" "$(1)/etc/init.d"
+	$(INSTALL_BIN) "$(PKG_INSTALL_DIR)/bin/qos-core" "$(1)/usr/bin/qos-core"
+	$(INSTALL_DATA) ./files/qos-ebpf "$(1)/usr/lib/campus-qos/qos-ebpf"
+	$(INSTALL_CONF) ./files/campusqos.config "$(1)/etc/config/campusqos"
+	$(INSTALL_BIN) ./files/campusqos.init "$(1)/etc/init.d/campusqos"
 endef
 
 $(eval $(call BuildPackage,campus-qos))

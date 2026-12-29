@@ -1,126 +1,29 @@
-use std::collections::{HashMap, HashSet};
+mod banks;
+pub(crate) mod media;
+use banks::{Banks, Plan};
+use media::Mirror;
+use qos_common::{Reasons, QOS_EBPF_ABI_VERSION};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use aya::maps::{Array, HashMap as BpfHashMap, MapError, PerCpuArray};
+use aya::maps::{Array, HashMap as BpfHashMap, PerCpuArray};
 use aya::{Ebpf, EbpfLoader};
 pub(crate) use links::lan_index;
 use links::LanLinks;
-use qos_common::{ClientPolicy, ClientState, GlobalClock, GlobalConfig, GlobalState};
+use qos_common::{ClientState, GlobalClock, GlobalConfig, GlobalState};
 
 use crate::policy::LoadedPolicy;
+
+const EXPECTED_SHA256: &str = "05f7fa54f42a40a623c9b072092ffd901210cce04175e10e583cee3d058bc8c2";
 
 pub struct QosEbpfEngine {
     bpf: Ebpf,
     iface: String,
-    applied: AppliedPolicy,
+    banks: Banks,
     links: LanLinks,
     pub needs_full_resync: bool,
-}
-
-#[derive(Default)]
-struct PolicyMaps {
-    clients: HashMap<u32, ClientPolicy>,
-    ports: HashMap<u32, u8>,
-}
-
-fn removed(result: Result<(), MapError>) -> Result<(), MapError> {
-    match result {
-        Err(MapError::KeyNotFound) => Ok(()),
-        Err(MapError::SyscallError(e)) if e.io_error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
-        other => other,
-    }
-}
-
-// Each entry represents the last successful syscall, even after a partial apply.
-// Rolling back runs the very same diff against the previously accepted policy.
-#[derive(Default)]
-struct AppliedPolicy {
-    clients: HashMap<u32, ClientPolicy>,
-    ports: HashSet<u32>,
-    flags: Option<u32>,
-    global: Option<GlobalConfig>,
-    flow: [Option<u64>; 2],
-}
-
-fn update<T: Copy + Eq>(
-    slot: &mut Option<T>,
-    value: T,
-    write: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    if *slot != Some(value) {
-        write()?;
-        *slot = Some(value);
-    }
-    Ok(())
-}
-
-impl AppliedPolicy {
-    fn global(
-        &mut self,
-        cfg: GlobalConfig,
-        write: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        update(&mut self.global, cfg, write)
-    }
-    fn clients(
-        &mut self,
-        wanted: &HashMap<u32, ClientPolicy>,
-        mut write: impl FnMut(u32, Option<ClientPolicy>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let stale: Vec<_> = self
-            .clients
-            .keys()
-            .filter(|ip| !wanted.contains_key(ip))
-            .copied()
-            .collect();
-        for ip in stale {
-            write(ip, None)?;
-            self.clients.remove(&ip);
-        }
-        for (&ip, &pol) in wanted {
-            if self.clients.get(&ip) != Some(&pol) {
-                write(ip, Some(pol))?;
-                self.clients.insert(ip, pol);
-            }
-        }
-        Ok(())
-    }
-
-    fn ports(
-        &mut self,
-        wanted: &HashSet<u32>,
-        mut write: impl FnMut(u32, Option<u8>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let stale: Vec<_> = self.ports.difference(wanted).copied().collect();
-        for key in stale {
-            write(key, None)?;
-            self.ports.remove(&key);
-        }
-        for &key in wanted {
-            if !self.ports.contains(&key) {
-                write(key, Some(1))?;
-                self.ports.insert(key);
-            }
-        }
-        Ok(())
-    }
-
-    fn flags(&mut self, write: impl FnOnce(u32) -> Result<(), String>) -> Result<(), String> {
-        let value = u32::from(self.clients.is_empty()) | (u32::from(self.ports.is_empty()) << 1);
-        update(&mut self.flags, value, || write(value))
-    }
-
-    fn flow(
-        &mut self,
-        rates: [u64; 2],
-        mut write: impl FnMut(u32, u64) -> Result<(), String>,
-    ) -> Result<(), String> {
-        for (i, rate) in rates.into_iter().enumerate() {
-            update(&mut self.flow[i], rate, || write(i as u32, rate))?;
-        }
-        Ok(())
-    }
 }
 
 impl QosEbpfEngine {
@@ -133,6 +36,11 @@ impl QosEbpfEngine {
         // Aya selects TCX on recent kernels and netlink clsact on older kernels.
         let bytes = fs::read(obj_path)
             .map_err(|e| format!("failed to read eBPF object {}: {e}", obj_path.display()))?;
+        if format!("{:x}", Sha256::digest(&bytes)) != EXPECTED_SHA256 {
+            return Err(format!(
+                "incompatible qos-ebpf object: ABI v{QOS_EBPF_ABI_VERSION} SHA-256 mismatch"
+            ));
+        }
         let mut loader = EbpfLoader::new();
         loader.btf(None);
         let bpf = loader
@@ -145,7 +53,7 @@ impl QosEbpfEngine {
         let mut engine = Self {
             bpf,
             iface: iface.to_string(),
-            applied: AppliedPolicy::default(),
+            banks: Banks::default(),
             links,
             needs_full_resync: false,
         };
@@ -167,194 +75,79 @@ impl QosEbpfEngine {
         self.links.verify(&self.iface)
     }
 
-    /// On uncertainty, discover even keys introduced by a rejected policy,
-    /// force all desired writes, and verify the resulting maps before trusting
-    /// the diff cache again. Steady-state control does no policy walks.
     pub fn apply_policy(&mut self, policy: &LoadedPolicy, flow: (u64, u64)) -> Result<(), String> {
-        let recovering = self.needs_full_resync;
-        self.needs_full_resync = true;
-        if recovering {
-            let mut actual = self.read_policy_maps()?;
-            actual
-                .clients
-                .retain(|ip, _| !policy.clients.contains_key(ip));
-            self.applied = AppliedPolicy {
-                clients: actual.clients,
-                ports: actual
-                    .ports
-                    .into_keys()
-                    .filter(|key| !policy.custom_ports.contains(key))
-                    .collect(),
-                ..AppliedPolicy::default()
-            };
+        // A full reload also withdraws media until the new owner and scope
+        // have been validated against the accepted operation.
+        let plan = Plan::new(policy, flow);
+        if !self.needs_full_resync && self.banks.active == plan {
+            self.needs_full_resync = true;
+            self.verify_policy()?;
+            self.needs_full_resync = false;
+            return Ok(());
         }
-        self.write_policy(policy)?;
-        self.update_flow_cap(flow.0, flow.1)?;
-        self.verify_policy()?;
+        self.commit(plan)
+    }
+
+    fn commit(&mut self, plan: Plan) -> Result<(), String> {
+        self.needs_full_resync = true;
+        self.banks.commit(&mut self.bpf, plan)?;
         self.needs_full_resync = false;
         Ok(())
     }
 
-    fn read_policy_maps(&self) -> Result<PolicyMaps, String> {
-        let clients = BpfHashMap::<_, u32, ClientPolicy>::try_from(
-            self.bpf
-                .map("CLIENT_POLICY")
-                .ok_or("missing CLIENT_POLICY")?,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut current = PolicyMaps::default();
-        for key in clients.keys() {
-            let ip = key.map_err(|e| e.to_string())?;
-            if current.clients.len() >= 256 || current.clients.contains_key(&ip) {
-                return Err("unstable client map".into());
-            }
-            let value = clients.get(&ip, 0).map_err(|e| e.to_string())?;
-            current.clients.insert(ip, value);
-        }
-        {
-            let raw = self.bpf.map("CUSTOM_PORTS").ok_or("missing CUSTOM_PORTS")?;
-            let ports = BpfHashMap::<_, u32, u8>::try_from(raw).map_err(|e| e.to_string())?;
-            for entry in ports.keys() {
-                let key = entry.map_err(|e| e.to_string())?;
-                if current.ports.len() >= 256 || current.ports.contains_key(&key) {
-                    return Err("unstable port map".into());
-                }
-                let value = ports.get(&key, 0).map_err(|e| e.to_string())?;
-                current.ports.insert(key, value);
-            }
-        }
-        Ok(current)
-    }
-
     pub fn verify_policy(&self) -> Result<(), String> {
-        let actual = self.read_policy_maps()?;
-        if actual.clients != self.applied.clients
-            || actual.ports.len() != self.applied.ports.len()
-            || self
-                .applied
-                .ports
-                .iter()
-                .any(|k| actual.ports.get(k) != Some(&1))
-        {
-            return Err("policy hash map readback mismatch".into());
+        self.banks.verify(&self.bpf)
+    }
+
+    pub fn update_rates(&mut self, cfg: GlobalConfig, flow: (u64, u64)) -> Result<(), String> {
+        let mut plan = self.banks.active.clone();
+        plan.rates(cfg, flow);
+        self.commit(plan)
+    }
+
+    pub fn update_media(&mut self, m: &Mirror) -> Result<(), String> {
+        let mut plan = self.banks.active.clone();
+        plan.mirror(m);
+        if plan == self.banks.active {
+            return Ok(());
         }
-        let global = Array::<_, GlobalConfig>::try_from(
-            self.bpf.map("GLOBAL_CFG").ok_or("missing GLOBAL_CFG")?,
-        )
-        .map_err(|e| e.to_string())?;
-        if global.get(&0, 0).ok() != self.applied.global {
-            return Err("GLOBAL_CFG readback mismatch".into());
-        }
-        {
-            let raw = self.bpf.map("OPT_FLAGS").ok_or("missing OPT_FLAGS")?;
-            let flags = Array::<_, u32>::try_from(raw).map_err(|e| e.to_string())?;
-            if flags.get(&0, 0).ok() != self.applied.flags {
-                return Err("OPT_FLAGS readback mismatch".into());
+        self.commit(plan)
+    }
+
+    pub fn read_reasons(&self) -> Result<[Reasons; 2], String> {
+        let raw = self.bpf.map("REASONS").ok_or("missing REASONS")?;
+        let map = PerCpuArray::<_, Reasons>::try_from(raw).map_err(|e| e.to_string())?;
+        let mut totals = [Reasons::default(); 2];
+        for (i, sum) in totals.iter_mut().enumerate() {
+            let rows = map.get(&(i as u32), 0).map_err(|e| e.to_string())?;
+            for row in rows.iter() {
+                sum.cas_retries = sum.cas_retries.saturating_add(row.cas_retries);
+                sum.cas_exhausted = sum.cas_exhausted.saturating_add(row.cas_exhausted);
+                sum.horizon_drop = sum.horizon_drop.saturating_add(row.horizon_drop);
+                sum.conservative_charge = sum
+                    .conservative_charge
+                    .saturating_add(row.conservative_charge);
+                sum.ce_marked = sum.ce_marked.saturating_add(row.ce_marked);
+                sum.ce_non_ect = sum.ce_non_ect.saturating_add(row.ce_non_ect);
+                sum.ce_helper_err = sum.ce_helper_err.saturating_add(row.ce_helper_err);
+                sum.csum_repair_drop = sum.csum_repair_drop.saturating_add(row.csum_repair_drop);
+                sum.missing_limit_clock = sum
+                    .missing_limit_clock
+                    .saturating_add(row.missing_limit_clock);
+                sum.flow_missing = sum.flow_missing.saturating_add(row.flow_missing);
+                sum.policy_mismatch = sum.policy_mismatch.saturating_add(row.policy_mismatch);
+                sum.media_mirror_hits = sum.media_mirror_hits.saturating_add(row.media_mirror_hits);
+                sum.media_mirror_expired = sum
+                    .media_mirror_expired
+                    .saturating_add(row.media_mirror_expired);
+                sum.media_flag_hits = sum.media_flag_hits.saturating_add(row.media_flag_hits);
+                sum.media_admitted_bytes = sum
+                    .media_admitted_bytes
+                    .saturating_add(row.media_admitted_bytes);
+                sum.media_rejected = sum.media_rejected.saturating_add(row.media_rejected);
             }
         }
-        {
-            let raw = self.bpf.map("FLOW_CAP").ok_or("missing FLOW_CAP")?;
-            let flow = Array::<_, u64>::try_from(raw).map_err(|e| e.to_string())?;
-            if [flow.get(&0, 0).ok(), flow.get(&1, 0).ok()] != self.applied.flow {
-                return Err("FLOW_CAP readback mismatch".into());
-            }
-        }
-        Ok(())
-    }
-
-    fn write_policy(&mut self, policy: &LoadedPolicy) -> Result<(), String> {
-        {
-            let mut cmap: BpfHashMap<_, u32, ClientPolicy> = self
-                .bpf
-                .map_mut("CLIENT_POLICY")
-                .ok_or_else(|| "CLIENT_POLICY map missing".to_string())?
-                .try_into()
-                .map_err(|e| format!("CLIENT_POLICY cast failed: {e}"))?;
-
-            self.applied.clients(&policy.clients, |ip, pol| {
-                match pol {
-                    Some(value) => cmap.insert(ip, value, 0),
-                    None => removed(cmap.remove(&ip)),
-                }
-                .map_err(|e| format!("CLIENT_POLICY update failed: {e}"))
-            })?;
-        }
-
-        {
-            let raw = self
-                .bpf
-                .map_mut("CUSTOM_PORTS")
-                .ok_or("missing CUSTOM_PORTS")?;
-            let mut ports = BpfHashMap::<_, u32, u8>::try_from(raw)
-                .map_err(|e| format!("CUSTOM_PORTS cast failed: {e}"))?;
-            self.applied.ports(&policy.custom_ports, |key, value| {
-                match value {
-                    Some(v) => ports.insert(key, v, 0),
-                    None => removed(ports.remove(&key)),
-                }
-                .map_err(|e| format!("CUSTOM_PORTS update failed: {e}"))
-            })?;
-        }
-
-        {
-            let raw = self.bpf.map_mut("OPT_FLAGS").ok_or("missing OPT_FLAGS")?;
-            let mut flags = Array::<_, u32>::try_from(raw)
-                .map_err(|e| format!("OPT_FLAGS cast failed: {e}"))?;
-            self.applied.flags(|v| {
-                flags
-                    .set(0, v, 0)
-                    .map_err(|e| format!("OPT_FLAGS set failed: {e}"))
-            })?;
-        }
-        self.update_global_cfg(policy.global)
-    }
-
-    pub fn update_global_cfg(&mut self, cfg: GlobalConfig) -> Result<(), String> {
-        let result = self.write_global_cfg(cfg);
-        self.needs_full_resync |= result.is_err();
-        result
-    }
-
-    fn write_global_cfg(&mut self, cfg: GlobalConfig) -> Result<(), String> {
-        let mut gmap: Array<_, GlobalConfig> = self
-            .bpf
-            .map_mut("GLOBAL_CFG")
-            .ok_or_else(|| "GLOBAL_CFG map missing".to_string())?
-            .try_into()
-            .map_err(|e| format!("GLOBAL_CFG cast failed: {e}"))?;
-        self.applied.global(cfg, || {
-            gmap.set(0, cfg, 0)
-                .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))?;
-            if gmap.get(&0, 0).ok() != Some(cfg) {
-                return Err("GLOBAL_CFG scalar readback mismatch".into());
-            }
-            Ok(())
-        })
-    }
-
-    /// Updates required `FLOW_CAP` BPF map (`[0]=dl_bps, [1]=ul_bps`) for multi-WAN per-flow protection.
-    pub fn update_flow_cap(&mut self, flow_dl_bps: u64, flow_ul_bps: u64) -> Result<(), String> {
-        let result = self.write_flow_cap(flow_dl_bps, flow_ul_bps);
-        self.needs_full_resync |= result.is_err();
-        result
-    }
-
-    fn write_flow_cap(&mut self, flow_dl_bps: u64, flow_ul_bps: u64) -> Result<(), String> {
-        {
-            let raw = self.bpf.map_mut("FLOW_CAP").ok_or("missing FLOW_CAP")?;
-            let mut fmap: Array<_, u64> = raw
-                .try_into()
-                .map_err(|e| format!("FLOW_CAP cast failed: {e}"))?;
-            self.applied.flow([flow_dl_bps, flow_ul_bps], |i, v| {
-                fmap.set(i, v, 0)
-                    .map_err(|e| format!("FLOW_CAP[{i}] set failed: {e}"))?;
-                if fmap.get(&i, 0).ok() != Some(v) {
-                    return Err(format!("FLOW_CAP[{i}] scalar readback mismatch"));
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
+        Ok(totals)
     }
 
     pub fn read_global_state(&self) -> Result<GlobalState, String> {
@@ -434,91 +227,6 @@ impl QosEbpfEngine {
 
     pub fn iface(&self) -> &str {
         &self.iface
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn writes(cache: &mut AppliedPolicy, p: &LoadedPolicy) -> usize {
-        let mut n = 0;
-        cache
-            .clients(&p.clients, |_, _| {
-                n += 1;
-                Ok(())
-            })
-            .unwrap();
-        cache
-            .ports(&p.custom_ports, |_, _| {
-                n += 1;
-                Ok(())
-            })
-            .unwrap();
-        cache
-            .flags(|_| {
-                n += 1;
-                Ok(())
-            })
-            .unwrap();
-        cache
-            .global(p.global, || {
-                n += 1;
-                Ok(())
-            })
-            .unwrap();
-        cache
-            .flow([100, 20], |_, _| {
-                n += 1;
-                Ok(())
-            })
-            .unwrap();
-        n
-    }
-
-    #[test]
-    fn reload_writes_only_changes_and_rolls_back_partial_success() {
-        let mut p = LoadedPolicy::default();
-        for i in 0..256 {
-            p.clients.insert(
-                i,
-                ClientPolicy {
-                    priority: 1,
-                    ..Default::default()
-                },
-            );
-            p.custom_ports.insert(65537 + i);
-        }
-        let mut cache = AppliedPolicy::default();
-        let initial = writes(&mut cache, &p);
-        let unchanged = writes(&mut cache, &p);
-        assert_eq!((initial, unchanged), (516, 0));
-        println!("Q12 full replay {initial}, unchanged HUP {unchanged}");
-        p.clients.get_mut(&42).unwrap().priority = 2;
-        assert_eq!(writes(&mut cache, &p), 1);
-        p.custom_ports.remove(&65537);
-        assert_eq!(writes(&mut cache, &p), 1);
-        assert!(cache
-            .flow([200, 40], |i, _| if i == 1 {
-                Err("failure".into())
-            } else {
-                Ok(())
-            })
-            .is_err());
-        assert_eq!(cache.flow, [Some(200), Some(20)]);
-        assert_eq!(writes(&mut cache, &p), 1);
-        let mut replacement = p.clients.clone();
-        replacement.remove(&1);
-        replacement.insert(999, ClientPolicy::default());
-        assert!(cache
-            .clients(&replacement, |_, v| if v.is_some() {
-                Err("failure".into())
-            } else {
-                Ok(())
-            })
-            .is_err());
-        assert_eq!(writes(&mut cache, &p), 1);
-        assert_eq!(cache.clients, p.clients);
     }
 }
 

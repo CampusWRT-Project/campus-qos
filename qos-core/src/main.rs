@@ -3,6 +3,7 @@ use runtime::{pressure, records};
 use stats_export::{apply, measurement};
 mod autorate;
 mod ebpf_loader;
+use ebpf_loader::media;
 mod mwan_snapshot;
 mod mwan_sync;
 mod nss_qdisc;
@@ -108,6 +109,8 @@ fn main() {
     });
     let mut pressure = pressure::Pressure::default();
     let mut reader = Reader::default();
+    let mut guard = media::Reader::default();
+    let mut mirror = media::Mirror::default();
     let mut publication = reader.read(
         &cur_policy.mwan_sync.stats_path,
         &operation.boot,
@@ -403,15 +406,13 @@ fn main() {
                 && !cur_policy.autorate.enabled
                 && !engine.needs_full_resync
             {
-                let mut changed = false;
-                if cur_policy.global.dl_rate_bps != mwan_snap.scaled_dl_bps
-                    || cur_policy.global.ul_rate_bps != mwan_snap.scaled_ul_bps
-                {
-                    let mut next = cur_policy.global;
-                    next.dl_rate_bps = mwan_snap.scaled_dl_bps;
-                    next.ul_rate_bps = mwan_snap.scaled_ul_bps;
-                    if let Err(e) = engine.update_global_cfg(next) {
-                        eprintln!("[qos-core] mwan-sync GLOBAL_CFG update failed: {e}");
+                let mut next = cur_policy.global;
+                next.dl_rate_bps = mwan_snap.scaled_dl_bps;
+                next.ul_rate_bps = mwan_snap.scaled_ul_bps;
+                let want_flow = (mwan_snap.flow_dl_bps, mwan_snap.flow_ul_bps);
+                if next != cur_policy.global || want_flow != active_flow_cap {
+                    if let Err(e) = engine.update_rates(next, want_flow) {
+                        eprintln!("[qos-core] MWAN bank update failed: {e}");
                     } else {
                         if next.ul_rate_bps != cur_policy.global.ul_rate_bps
                             && reason == SyncReason::Periodic
@@ -419,30 +420,8 @@ fn main() {
                             reason = SyncReason::UploadChanged;
                         }
                         cur_policy.global = next;
-                        changed = true;
+                        active_flow_cap = want_flow;
                     }
-                }
-                let want_flow = (mwan_snap.flow_dl_bps, mwan_snap.flow_ul_bps);
-                // A partial write can leave one direction pending even if the
-                // desired tuple has since reverted. Diff each acknowledged slot.
-                if let Err(e) = engine.update_flow_cap(want_flow.0, want_flow.1) {
-                    eprintln!("[qos-core] mwan-sync FLOW_CAP update failed: {e}");
-                } else if active_flow_cap != want_flow {
-                    active_flow_cap = want_flow;
-                    changed = true;
-                }
-                if changed {
-                    eprintln!(
-                        "[qos-core] mwan-sync: mode={} healthy={}/{} scale=x{} -> global dl={} B/s ul={} B/s, per-flow cap={}/{} B/s",
-                        mwan_snap.mode,
-                        mwan_snap.healthy_wans,
-                        mwan_snap.configured_wans,
-                        mwan_snap.scale_factor,
-                        cur_policy.global.dl_rate_bps,
-                        cur_policy.global.ul_rate_bps,
-                        active_flow_cap.0,
-                        active_flow_cap.1
-                    );
                 }
             }
 
@@ -498,22 +477,22 @@ fn main() {
                 last_verify = now;
             }
             let at = records::now_ms();
-            let mut proof = measurement::proof(&operation, engine.ifindex(), &ns, at);
-            let gs = engine.read_global_state();
-            if let Ok(global) = &gs {
-                let cfg = cur_policy.global;
-                let keep = 100 - cfg.game_reserve_pct.min(50);
-                if global.last_game_ns > 0
-                    && cfg.game_prio_enabled != 0
-                    && global.last_now_ns.saturating_sub(global.last_game_ns)
-                        < qos_common::GAME_ACTIVE_WINDOW_NS
-                    && [cfg.dl_rate_bps, cfg.ul_rate_bps]
-                        .iter()
-                        .any(|&n| n > 0 && u128::from(n) * u128::from(keep) < 12_500_000)
-                {
-                    proof.actuator = false;
+            if control_due {
+                mirror = media::Mirror::default();
+                if !engine.needs_full_resync {
+                    let desired = if pressure.optional() && link_error.is_none() && !receipt_due {
+                        guard.read(&operation, engine.ifindex(), at)
+                    } else {
+                        media::Mirror::default()
+                    };
+                    match engine.update_media(&desired) {
+                        Ok(()) => mirror = desired,
+                        Err(e) => eprintln!("[qos-core] media bank update failed: {e}"),
+                    }
                 }
             }
+            let proof = measurement::proof(&operation, engine.ifindex(), &ns, at);
+            let gs = engine.read_global_state();
             let lat = prober.snapshot();
             if control_due {
                 sample = meter.sample(Input {
@@ -542,7 +521,7 @@ fn main() {
                             let mut next = cur_policy.global;
                             next.dl_rate_bps = dl;
                             next.ul_rate_bps = ul;
-                            match engine.update_global_cfg(next) {
+                            match engine.update_rates(next, active_flow_cap) {
                                 Ok(()) => {
                                     if ul != cur_policy.global.ul_rate_bps
                                         && reason == SyncReason::Periodic
@@ -641,6 +620,8 @@ fn main() {
                         "standalone"
                     };
                     let report = Publication {
+                        media: mirror.status(at),
+                        reasons: engine.read_reasons().ok(),
                         op: &operation,
                         seq: next_seq,
                         errors,

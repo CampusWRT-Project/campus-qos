@@ -1,5 +1,9 @@
 .gitattributes text eol=lf
+.gitignore text eol=lf
+LICENSE text eol=lf
 *.init text eol=lf
+openwrt/**/Makefile text eol=lf
+openwrt/campus-qos/files/qos-ebpf -text
 openwrt/**/*.json text eol=lf
 openwrt/**/*.config text eol=lf
 openwrt/**/*.js text eol=lf
@@ -10,6 +14,9 @@ tests/*.cjs text eol=lf
 tests/*.py text eol=lf
 .github/workflows/*.yml text eol=lf
 qos-core/**/*.rs text eol=lf
-qos-core/Cargo.toml text eol=lf
+Cargo.toml text eol=lf
 Cargo.lock text eol=lf
 README.md text eol=lf
+qos-common/**/*.rs text eol=lf
+qos-ebpf/**/*.rs text eol=lf
+xtask/**/*.rs text eol=lf

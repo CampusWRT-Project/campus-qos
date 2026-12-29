@@ -239,13 +239,13 @@ impl RateTracker {
         }
         let eff_dl_cap = if cfg.dl_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
-            ((u128::from(cfg.dl_rate_bps) * u128::from(keep) / 100) as u64).max(125_000)
+            qos_common::scaled_limit(cfg.dl_rate_bps, keep)
         } else {
             cfg.dl_rate_bps
         };
         let eff_ul_cap = if cfg.ul_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
-            ((u128::from(cfg.ul_rate_bps) * u128::from(keep) / 100) as u64).max(125_000)
+            qos_common::scaled_limit(cfg.ul_rate_bps, keep)
         } else {
             cfg.ul_rate_bps
         };
@@ -447,19 +447,23 @@ impl RateTracker {
             );
         }
         if let Some(nsnap) = nss_qdisc {
-            let _ = write!(
-                out,
-                "\"nss_offload\":{{\"backend\":\"{}\",\"reason\":\"{}\",\"verified\":{},\"hw_flowtable_active\":{},\"ecm_active\":{},\"qdisc_capable\":{},\"qdisc_active\":{},\"hw_prio_active\":{},\"shaper_dev\":\"{}\",\"lanes\":{},\"ul_kbit\":{},\"fastlane\":{}}},",
-                nsnap.backend.as_str(), nsnap.reason, nsnap.verified, nsnap.hw_flowtable_active,
-                if nsnap.ecm_active { "true" } else { "false" },
-                if nsnap.qdisc_capable { "true" } else { "false" },
-                if nsnap.qdisc_active { "true" } else { "false" },
-                if nsnap.hw_prio_active { "true" } else { "false" },
-                json_esc(&nsnap.shaper_dev),
-                if nsnap.lanes { "true" } else { "false" },
-                nsnap.ul_kbit,
-                if nsnap.fastlane { "true" } else { "false" },
-            );
+            let offload = serde_json::json!({
+                "backend": nsnap.backend.as_str(),
+                "reason": nsnap.reason,
+                "verified": nsnap.verified,
+                "hw_flowtable_active": nsnap.hw_flowtable_active,
+                "ecm_active": nsnap.ecm_active,
+                "qdisc_capable": nsnap.qdisc_capable,
+                "qdisc_active": nsnap.qdisc_active,
+                "hw_prio_active": nsnap.hw_prio_active,
+                "shaper_dev": nsnap.shaper_dev,
+                "lanes": nsnap.lanes,
+                "ul_kbit": nsnap.ul_kbit,
+                "fastlane": nsnap.fastlane,
+            });
+            out.push_str("\"nss_offload\":");
+            out.push_str(&offload.to_string());
+            out.push(',');
         }
         out.push_str("\"clients\":[");
 

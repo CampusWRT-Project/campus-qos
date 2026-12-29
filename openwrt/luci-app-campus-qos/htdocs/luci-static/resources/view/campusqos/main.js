@@ -211,6 +211,64 @@ function svgAreaPts(linePts, h, pad) {
 	return x0 + ',' + yBot + ' ' + linePts + ' ' + x1 + ',' + yBot;
 }
 
+/**
+ * Displays verified upload shaping separately from priority-only mapping.
+ * @param {!Object} data Current QoS v2 telemetry.
+ * @param {!HTMLElement} pill Hardware status indicator.
+ * @param {!HTMLElement} note Coverage and queue details.
+ */
+function renderOffloadStatus(data, pill, note) {
+  const nss = data.nss_offload || {};
+  const details = [];
+  let label = nss.ecm_active ? '高通 NSS/ECM' : '硬件卸载';
+  if (nss.backend === 'qca_ppe') {
+    label = '高通 PPE';
+  } else if (nss.backend === 'mtk_ppe') {
+    label = '联发科 MTK PPE';
+  }
+
+  if (data.low_rate_floor_active) {
+    details.push('游戏预留生效时，v2 普通流量最低按 125 KB/s 处理');
+  }
+  if (data.guard_upload_media?.coverage_state === 'unsupported') {
+    details.push('当前版本不支持 Guard 上行媒体识别');
+  }
+  const active = nss.ecm_active || nss.hw_flowtable_active ||
+      nss.hw_prio_active || nss.qdisc_active;
+  if (active) {
+    details.push('硬件加速路径下，终端计数仅覆盖经过 TC 的流量');
+  }
+
+  const failed = nss.reason && nss.reason !== 'ok';
+  let state = 'info';
+  let status = nss.hw_prio_active ? '队列映射' : '未启用整形';
+  if (nss.qdisc_active && nss.verified && nss.reason === 'ok') {
+    state = 'ok';
+    status = '上行队列已核验';
+    let path = nss.lanes ? 'DSA 分道，LAN 不限速' : '物理口直连';
+    if (nss.backend === 'qca_ppe') {
+      path = 'PPE 上行端口';
+    }
+    const lane = nss.fastlane ? '，游戏快车道' : '';
+    const rate = nss.ul_kbit / 1000;
+    details.push(`${label} · ${nss.shaper_dev} ↑${rate} Mbps（${path}${lane}）`);
+  } else if (failed || nss.qdisc_active) {
+    state = 'warn';
+    status = `未核验 · ${nss.reason || 'unknown'}`;
+  }
+  if (nss.hw_prio_active) {
+    const games = nss.fastlane ? '游戏/VIP 0:9，' : '';
+    details.push(`campusqos_hw 入表前队列映射 · ${games}媒体 0:5`);
+  }
+
+  pill.style.display = active || failed ? '' : 'none';
+  pill.className = `cq-pill ${state}`;
+  pill.lastChild.textContent = `${label} ${status}`;
+  pill.title = details.join('。');
+  note.style.display = details.length ? 'flex' : 'none';
+  note.textContent = pill.title;
+}
+
 return view.extend({
 	_paused: false,
 	_interval: 2,
@@ -720,7 +778,6 @@ return view.extend({
 			const lat = d.latency || {};
 			const ar = d.autorate || {};
 			const mw = d.mwan || {};
-			const nss = d.nss_offload || {};
 			const cls = d.clients || [];
 			ecnNotice.style.display = cfg.ecn_enabled && d.guard_clear_ecn !== false ? '' : 'none';
 			ecnNotice.textContent = d.guard_clear_ecn === true ? '检测到 ECN 清除策略，请核对入站配置。' : 'ECN 协同状态尚未验证。';
@@ -732,27 +789,7 @@ return view.extend({
 				: 'eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan');
 			if (d.running && d.policy_generation) statusPill.lastChild.textContent += ' · 策略版本 ' + d.policy_generation;
 
-			const limitations = [];
-			if (d.low_rate_floor_active) limitations.push('游戏预留生效时，v2 普通流量最低按 125 KB/s 处理');
-			if (d.guard_upload_media?.coverage_state === 'unsupported') limitations.push('当前版本不支持 Guard 上行媒体识别');
-			const label = nss.backend === 'qca_ppe' ? '高通 PPE' : nss.backend === 'mtk_ppe' ? '联发科 MTK PPE' : '高通 NSS/ECM';
-			const failed = nss.reason && nss.reason !== 'ok';
-			const shaped = nss.qdisc_active && nss.verified && !failed;
-			const priority = nss.hw_prio_active;
-			const active = nss.ecm_active || nss.hw_flowtable_active || priority || nss.qdisc_active;
-			if (active) limitations.push('硬件加速路径下，终端计数仅覆盖经过 TC 的流量');
-			if (shaped) {
-				const path = nss.lanes ? 'DSA 分道，LAN 不限速' : nss.backend === 'qca_ppe' ? 'PPE 上行端口' : '物理口直连';
-				limitations.push(label + ' · ' + nss.shaper_dev + ' ↑' + (nss.ul_kbit / 1000) + ' Mbps（' + path + (nss.fastlane ? '，游戏快车道' : '') + '）');
-			}
-			if (priority) limitations.push('campusqos_hw 入表前队列映射 · ' + (nss.fastlane ? '游戏/VIP 0:9，' : '') + '媒体 0:5');
-			nssPill.style.display = active || failed ? '' : 'none';
-			nssPill.className = 'cq-pill ' + (shaped ? 'ok' : failed || nss.qdisc_active ? 'warn' : 'info');
-			nssPill.lastChild.textContent = label + (shaped ? ' 上行队列已核验' : failed || nss.qdisc_active
-				? ' 未核验 · ' + (nss.reason || 'unknown') : priority ? ' 队列映射' : ' 未启用整形');
-			nssPill.title = limitations.join('。');
-			nssNoteEl.style.display = limitations.length ? 'flex' : 'none';
-			nssNoteEl.textContent = limitations.join('。');
+			renderOffloadStatus(d, nssPill, nssNoteEl);
 
 			const gr = d.probe_ok === false ? 'N/A' : (lat.grade || 'N/A');
 			gradePill.className = 'cq-pill ' + (gr === 'A+' || gr === 'A' ? 'ok' : (gr === 'B' ? 'warn' : (gr === 'N/A' ? 'info' : 'bulk')));
@@ -1036,9 +1073,13 @@ return view.extend({
 		o = s.option(form.Flag, 'mwan_flow_cap', _('多线单流防爆保护（单条大象流封顶单线带宽）'),
 			_('2 线及以上叠加时，通过 eBPF FLOW_CAP 将单条 TCP/UDP 下载流限制在单线带宽内，防止单连接把某一条校园网线路塞满拖慢游戏，同时多线程仍可跑满 N 线总速。'));
 		o.rmempty = false; o.default = '1'; o.depends('mwan_sync', '1');
-		o = s.option(form.Flag, 'nss_qdisc', _('启用 NSS/PPE 上行整形与硬件优先级'),
-			_('高通 NSS/ECM 使用 nssfq_codel 和 64 包游戏快车道。启用选择性硬件卸载时，高通 PPE 使用 TBF 上行整形和可选 RED，高通与联发科 PPE 均支持游戏和媒体队列映射。'));
-		o.rmempty = false; o.default = '1';
+		o = s.option(form.Flag, 'nss_qdisc',
+		    _('启用 NSS/PPE 上行整形与硬件优先级'),
+		    _('高通 NSS/ECM 使用 nssfq_codel 和 64 包游戏快车道。' +
+		      '启用选择性硬件卸载时，高通 PPE 使用 TBF 上行整形和可选 RED，' +
+		      '高通与联发科 PPE 均支持游戏和媒体队列映射。'));
+		o.rmempty = false;
+		o.default = '1';
 		o = s.option(form.Flag, 'game_prio', _('启用 P0 电竞极速通道（无畏契约 / Deadlock / Steam / Vivox / ACK）')); o.rmempty = false;
 		o = s.option(form.Value, 'game_reserve_pct', _('检测到游戏活跃时动态预留带宽余量 (%)'),
 			_('游戏活跃期间自动压低大象流上限，游戏结束后 3 秒恢复 100% 满速。'));

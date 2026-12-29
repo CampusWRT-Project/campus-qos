@@ -63,6 +63,7 @@ jobs:
       - name: Check workspace and OpenWrt files
         run: |
           cargo +stable fmt --all -- --check
+          cargo +stable fmt --manifest-path qos-ebpf/Cargo.toml -- --check
           cargo +stable clippy --workspace --all-targets --locked -- -D warnings
           dash -n openwrt/campus-qos/files/campusqos.init
           busybox ash -n openwrt/campus-qos/files/campusqos.init
@@ -81,7 +82,9 @@ jobs:
         run: |
           TMP_BPF="$(mktemp -d)"
           curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
-            | tar --zstd -xf - -C "$TMP_BPF"
+            -o "$TMP_BPF/linker.tar.zst"
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $TMP_BPF/linker.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$TMP_BPF/linker.tar.zst" -C "$TMP_BPF"
           BPF_BIN="$(find "$TMP_BPF" -name bpf-linker \( -type f -o -type l \) | head -n 1)"
           test -n "$BPF_BIN"
           install -Dm755 "$BPF_BIN" "$HOME/.local/bin/bpf-linker"
@@ -93,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           # xtask writes into its checkout. Build only in an isolated copy.
-          echo '42a2986b69009c14a1dbc8c4167f289e695b2db61e2542b1deb3470245593aeb  openwrt/campus-qos/files/qos-ebpf' | sha256sum -c -
+          echo '05f7fa54f42a40a623c9b072092ffd901210cce04175e10e583cee3d058bc8c2  openwrt/campus-qos/files/qos-ebpf' | sha256sum -c -
           committed="$RUNNER_TEMP/qos-ebpf.committed"
           built=qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
           cp openwrt/campus-qos/files/qos-ebpf "$committed"
@@ -110,10 +113,25 @@ jobs:
           from elftools.elf.elffile import ELFFile
 
           # Legacy Aya map definitions: type, key bytes, value bytes, capacity, flags, id, pinning.
+          # ABI v3 folds both FLOW_CAP slots into the scalar bank.
           required = {
-              "CLIENT_POLICY", "CLIENT_STATE", "CUSTOM_PORTS", "FLOW_CAP", "FLOW_CLOCK",
-              "GAME_PPS", "GLOBAL_CFG", "GLOBAL_CLOCK", "GLOBAL_STATS", "OPT_FLAGS", "SCRATCH",
+              "POLICY_SELECTOR": (1, 4, 8, 1, 1, 0, 0),
+              "LIMIT_CLOCK": (1, 4, 16, 256, 1, 0, 0),
+              "CLIENT_STATE": (9, 4, 88, 512, 0, 0, 0),
+              "FLOW_CLOCK": (9, 4, 8, 4096, 0, 0, 0),
+              "GLOBAL_CLOCK": (2, 4, 32, 1, 0, 0, 0),
+              "GLOBAL_STATS": (6, 4, 304, 1, 0, 0, 0),
+              "REASONS": (6, 4, 128, 2, 0, 0, 0),
+              "GAME_PPS": (6, 4, 4, 1, 0, 0, 0),
+              "GAME_SEC": (6, 4, 8, 1, 0, 0, 0),
+              "PACKET": (6, 4, 40, 1, 0, 0, 0),
+              "CONFIG_COPY": (6, 4, 72, 1, 0, 0, 0),
           }
+          for bank in [0, 1]:
+              required[f"GLOBAL_CFG_{bank}"] = (2, 4, 72, 1, 0, 0, 0)
+              required[f"CLIENT_POLICY_{bank}"] = (1, 4, 24, 256, 1, 0, 0)
+              required[f"PORT_POLICY_{bank}"] = (1, 4, 1, 256, 1, 0, 0)
+              required[f"MEDIA_MIRROR_{bank}"] = (1, 4, 16, 256, 1, 0, 0)
 
           def contract(path):
               with open(path, "rb") as f:
@@ -134,8 +152,8 @@ jobs:
                           if sym["st_size"] != 28 or sym.name in maps or sym["st_info"]["type"] != "STT_OBJECT":
                               sys.exit(f"Invalid map definition in {path}: {sym.name}")
                           maps[sym.name] = struct.unpack_from("<7I", data, sym["st_value"])
-                  if programs != {"qos_lan_egress", "qos_lan_ingress"} or maps.keys() != required:
-                      sys.exit(f"Invalid classifiers or map names in {path}: {programs} {maps.keys()}")
+                  if programs != {"qos_lan_egress", "qos_lan_ingress"} or maps != required:
+                      sys.exit(f"Invalid classifiers or ABI v3 maps in {path}: {programs} {maps}")
                   return maps
 
           tracked, built = map(contract, sys.argv[1:])

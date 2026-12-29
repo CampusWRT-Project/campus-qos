@@ -25,9 +25,25 @@ With AutoRate off, a zero cap in both directions leaves global shaping disabled.
 * AutoRate requires verified handling and two complete intervals after a
   baseline. Missing or unqualified offload counters pause adaptation.
   Device counters can include local traffic. Client totals cover LAN TC only.
-* NSS upload requests below 1,000 kbit/s are unsupported. The v2 classifiers
-  can floor ordinary traffic at 125,000 B/s during the game reserve window.
-  Guard upload media classification and native IPv6 host caps are unsupported.
+* A finite limit stays between 1 B/s and the configured cap. At 0.50 Mbps
+  and 15% active reserve, ordinary traffic gets 53,125 B/s. The classifier
+  charges the full skb length including GSO and rounds service time up.
+* ABI v3 publishes verified global and per-flow rates, IPv4 client policy,
+  custom ports and media hints through one two-bank selector. Up to 256
+  finite IPv4 client clocks survive eviction from the 512-row telemetry LRU.
+  A transition needing more than 256 old and new clocks combined is rejected.
+  Native IPv6 host limits remain unsupported.
+* Guard may publish a complete, root-private IPv4 destination lease in
+  `/tmp/campusguard/media-v1.json`. The upload hook checks the selected LAN,
+  generation and boot-clock deadline before policing. The lease is at most
+  six seconds. Empty sets revoke all hints. The existing media mark stays
+  read-only. Per-direction `reasons` in the stats file distinguish mirror
+  hits, expired evidence, ECN outcomes, missing clocks and CAS exhaustion.
+* NSS upload requests below 1,000 kbit/s are unsupported. The software
+  planner requires an exact same-boot hierarchy and device identity. It
+  changes rates in place and verifies rollback after partial failure.
+  Unknown trees are left untouched. An uncertain rollback blocks further
+  changes pending inspection. Readback alone cannot certify QCA hardware.
 
 Validate a rendered policy with `qos-core --check-policy PATH`. Rates must
 convert to whole bytes per second. Reload with `/etc/init.d/campusqos reload`.
@@ -44,7 +60,9 @@ Guard. A null rate indicates a gap. A verified idle sample reports zero.
 
 Use stable Rust for the workspace.
 The eBPF build also requires the pinned nightly, Rust sources and `bpf-linker` 0.13.0 on PATH.
-The release task replaces `openwrt/campus-qos/files/qos-ebpf` with the new object.
+The release task replaces the packaged object. The daemon pins the ABI v3
+ELF digest in the loader. Update that digest and the workflow together only
+after two independent locked builds agree and the verifier accepts the result.
 
 ```sh
 cargo +stable test --workspace --locked

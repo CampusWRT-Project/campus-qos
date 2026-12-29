@@ -30,7 +30,11 @@ pub(super) fn detect_hw_backend() -> HwOffloadBackend {
     }
     if let Ok(entries) = fs::read_dir("/sys/kernel/debug") {
         let mut has_mtk = false;
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                // An incomplete scan cannot establish which PPE family owns the port.
+                return HwOffloadBackend::None;
+            };
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
             let p = entry.path();
@@ -73,6 +77,10 @@ pub(super) fn publish_marker(snapshot: &NssQdiscSnapshot) -> io::Result<()> {
         return Ok(());
     }
     records::write_atomic(path, &content, 128)
+}
+
+pub(super) fn marker_exists() -> bool {
+    Path::new(HW_SHAPER_MARKER).exists()
 }
 
 pub(super) fn clear_marker() -> io::Result<()> {
