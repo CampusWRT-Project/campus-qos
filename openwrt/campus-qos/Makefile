@@ -38,7 +38,7 @@ define Package/campus-qos
   CATEGORY:=Network
   SUBMENU:=Routing and Redirection
   TITLE:=Zero-overhead Rust + Aya eBPF TCX QoS & Gaming Accelerator
-  URL:=https://github.com/NeolnaX/campus-qos
+  URL:=https://github.com/CampusWRT-Project/campus-qos
   DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf +tc-tiny +nftables-json
 endef
 

@@ -13,7 +13,7 @@
   - Whenever gaming traffic is active (3 s hold window), bulk elephant downloads are dynamically trimmed by `game_reserve_pct` (default `15%`) to keep Bufferbloat near zero, then smoothly restored to 100% once gaming stops.
 - **100% CampusGuard Anti-Detection Coexistence**:
   - Never mutates wire DSCP (`CS0`), TTL (`128/64`), or IPID (`0`).
-  - Coexists directly on `br-lan` `clsact` alongside [`NeolnaX/ua2f-rs`](https://github.com/NeolnaX/ua2f-rs).
+  - Coexists directly on `br-lan` `clsact` alongside [`CampusWRT-Project/ua2f-rs`](https://github.com/CampusWRT-Project/ua2f-rs).
 - **5 ms Zero-Downtime BPF Map Hot-Reload (`SIGHUP`) & Live tmpfs Telemetry**:
   - Change per-IP bandwidth caps or VIP gaming priority live in LuCI without restarting firewall or dropping active matches.
   - Exports per-device live RX/TX Mbps, game PPS, and EDT drops to `/tmp/campus-qos/qos_stats.json` (zero flash wear).
