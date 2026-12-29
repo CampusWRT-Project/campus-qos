@@ -19,6 +19,7 @@ const HISTORY_CAP: usize = 60;
 
 #[derive(Clone, Copy)]
 struct HistPoint {
+    time_s: f64,
     dl_kbps: u64,
     ul_kbps: u64,
     game_pps: u64,
@@ -53,7 +54,8 @@ pub struct Telemetry<'a> {
     pub cfg: &'a GlobalConfig,
     pub gs: &'a GlobalState,
     pub policies: &'a HashMap<u32, ClientPolicy>,
-    pub clients: &'a [(u32, ClientState)],
+    pub clients: Option<&'a HashMap<u32, ClientState>>,
+    pub interval_ms: u64,
     pub lat: &'a LatencySnapshot,
     pub ar: &'a AutoRateStatus,
     pub mwan: &'a MwanSyncSnapshot,
@@ -62,6 +64,35 @@ pub struct Telemetry<'a> {
     pub wan_totals: Option<WanTotals>,
 }
 
+struct Row {
+    ip_u32: u32,
+    rx_bps: u64,
+    tx_bps: u64,
+    rx_pps: u64,
+    tx_pps: u64,
+    game_pps: u64,
+    ago_s: u64,
+}
+
+pub struct Rates {
+    pub dl_bps: u64,
+    pub ul_bps: u64,
+    rx_pps: u64,
+    tx_pps: u64,
+    game_pps: u64,
+    drop_pps: u64,
+    pub activity: GameActivity,
+    pub valid: bool,
+    wan_valid: bool,
+}
+
+impl Rates {
+    pub fn pps(&self) -> u64 {
+        self.rx_pps.saturating_add(self.tx_pps)
+    }
+}
+
+#[derive(Default)]
 pub struct RateTracker {
     last_game: Option<(u64, f64)>,
     prev_global: Option<(GlobalState, f64)>,
@@ -70,8 +101,10 @@ pub struct RateTracker {
     hw_tx_bytes: u64,
     hw_rx_pkts: u64,
     hw_tx_pkts: u64,
-    prev_clients: HashMap<u32, (u64, u64, u64, u64, u64)>, // (rx_b, tx_b, rx_p, tx_p, game_p)
-    client_last_seen_s: HashMap<u32, f64>,
+    prev_clients: HashMap<u32, (ClientState, f64)>,
+    prev_client_time: Option<f64>,
+    rows: Vec<Row>,
+    output: String,
     peak_dl_bps: u64,
     peak_ul_bps: u64,
     peak_game_pps: u64,
@@ -79,49 +112,18 @@ pub struct RateTracker {
 }
 
 impl RateTracker {
-    pub fn new() -> Self {
-        Self {
-            last_game: None,
-            prev_global: None,
-            prev_wan_totals: None,
-            hw_rx_bytes: 0,
-            hw_tx_bytes: 0,
-            hw_rx_pkts: 0,
-            hw_tx_pkts: 0,
-            prev_clients: HashMap::new(),
-            client_last_seen_s: HashMap::new(),
-            peak_dl_bps: 0,
-            peak_ul_bps: 0,
-            peak_game_pps: 0,
-            history: VecDeque::with_capacity(HISTORY_CAP),
-        }
-    }
-
-    pub fn render_json(
+    pub fn sample(
         &mut self,
-        telemetry: Telemetry<'_>,
-    ) -> (String, u64, u64, u64, GameActivity) {
-        let Telemetry {
-            iface,
-            uptime_s,
-            now_mono_s,
-            cfg,
-            gs,
-            policies,
-            clients,
-            lat,
-            ar,
-            mwan,
-            tuner,
-            nss_qdisc,
-            wan_totals,
-        } = telemetry;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let (dl_bps, ul_bps, rx_pps, tx_pps, game_pps, drop_pps, dt) =
+        cfg: &GlobalConfig,
+        gs: &GlobalState,
+        now_mono_s: f64,
+        wan_totals: Option<WanTotals>,
+    ) -> Rates {
+        let valid = self.prev_global.is_some_and(|(prev, _)| {
+            gs.total_rx_bytes >= prev.total_rx_bytes && gs.total_tx_bytes >= prev.total_tx_bytes
+        });
+        let mut wan_valid = false;
+        let (dl_bps, ul_bps, rx_pps, tx_pps, game_pps, drop_pps) =
             if let Some((pg, pt)) = self.prev_global {
                 let dt = (now_mono_s - pt).max(0.1);
                 let drx_b = gs.total_rx_bytes.saturating_sub(pg.total_rx_bytes) as f64;
@@ -141,10 +143,9 @@ impl RateTracker {
                     (dtx_p / dt) as u64,
                     (dgm / dt) as u64,
                     (ddr / dt) as u64,
-                    dt,
                 )
             } else {
-                (0, 0, 0, 0, 0, 0, 1.0)
+                (0, 0, 0, 0, 0, 0)
             };
         self.prev_global = Some((*gs, now_mono_s));
 
@@ -156,6 +157,7 @@ impl RateTracker {
                 let fused = if let Some((prev_w, pt)) = self.prev_wan_totals {
                     // Guard against WAN set changes or counter reset when a macvlan restarts
                     if cur_w.0 == prev_w.0 && cur_w.1 >= prev_w.1 && cur_w.2 >= prev_w.2 {
+                        wan_valid = true;
                         let wdt = (now_mono_s - pt).max(0.1);
                         let drx_b = cur_w.1 - prev_w.1;
                         let dtx_b = cur_w.2 - prev_w.2;
@@ -184,10 +186,7 @@ impl RateTracker {
                 self.prev_wan_totals = Some((cur_w, now_mono_s));
                 fused
             }
-            None => {
-                self.prev_wan_totals = None;
-                (dl_bps, ul_bps, rx_pps, tx_pps)
-            }
+            None => (dl_bps, ul_bps, rx_pps, tx_pps),
         };
 
         if dl_bps > self.peak_dl_bps {
@@ -200,17 +199,6 @@ impl RateTracker {
             self.peak_game_pps = game_pps;
         }
 
-        if self.history.len() >= HISTORY_CAP {
-            self.history.pop_front();
-        }
-        self.history.push_back(HistPoint {
-            dl_kbps: (dl_bps.saturating_mul(8)) / 1000,
-            ul_kbps: (ul_bps.saturating_mul(8)) / 1000,
-            game_pps,
-            drop_pps,
-            delta_rtt_x10: (lat.delta_ms.max(0.0) * 10.0).round() as u64,
-        });
-
         // Monitor mode can leave last_now_ns frozen indefinitely after the last game packet.
         if self.last_game.map(|(stamp, _)| stamp) != Some(gs.last_game_ns) {
             let age = gs.last_now_ns.saturating_sub(gs.last_game_ns) as f64 / 1e9;
@@ -222,6 +210,69 @@ impl RateTracker {
             && self
                 .last_game
                 .is_some_and(|(_, seen)| now_mono_s - seen < GAME_ACTIVE_WINDOW_NS as f64 / 1e9);
+
+        Rates {
+            dl_bps,
+            ul_bps,
+            rx_pps,
+            tx_pps,
+            game_pps,
+            drop_pps,
+            activity: if game_active {
+                GameActivity::Active
+            } else {
+                GameActivity::Idle
+            },
+            valid,
+            wan_valid,
+        }
+    }
+
+    pub fn render_json(&mut self, telemetry: Telemetry<'_>) -> &str {
+        let Telemetry {
+            iface,
+            uptime_s,
+            now_mono_s,
+            cfg,
+            gs,
+            policies,
+            clients,
+            interval_ms,
+            lat,
+            ar,
+            mwan,
+            tuner,
+            nss_qdisc,
+            wan_totals,
+        } = telemetry;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let Rates {
+            dl_bps,
+            ul_bps,
+            rx_pps,
+            tx_pps,
+            game_pps,
+            drop_pps,
+            activity,
+            valid,
+            wan_valid,
+        } = self.sample(cfg, gs, now_mono_s, wan_totals);
+        let game_active = activity == GameActivity::Active;
+        if self.history.len() >= HISTORY_CAP {
+            self.history.pop_front();
+        }
+        self.history.push_back(HistPoint {
+            time_s: now_mono_s,
+            dl_kbps: (dl_bps.saturating_mul(8)) / 1000,
+            ul_kbps: (ul_bps.saturating_mul(8)) / 1000,
+            game_pps,
+            drop_pps,
+            delta_rtt_x10: (lat.delta_ms.max(0.0) * 10.0).round() as u64,
+        });
 
         let eff_dl_cap = if cfg.dl_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
@@ -236,85 +287,69 @@ impl RateTracker {
             cfg.ul_rate_bps
         };
 
-        struct Row {
-            ip_u32: u32,
-            rx_bps: u64,
-            tx_bps: u64,
-            rx_pps: u64,
-            tx_pps: u64,
-            game_pps: u64,
-            ago_s: u64,
-            st: ClientState,
-            pol: ClientPolicy,
-        }
-        let mut rows = Vec::with_capacity(clients.len());
-        let mut next_prev = HashMap::with_capacity(clients.len());
-        let mut next_last_seen_s = HashMap::with_capacity(clients.len());
-        for &(ip_u32, st) in clients {
-            let (rx_bps, tx_bps, crx_pps, ctx_pps, gpps, active_now) =
-                if let Some(&(prx, ptx, prxp, ptxp, pgm)) = self.prev_clients.get(&ip_u32) {
-                    let changed = st.rx_bytes != prx
-                        || st.tx_bytes != ptx
-                        || st.rx_pkts != prxp
-                        || st.tx_pkts != ptxp;
-                    (
-                        (st.rx_bytes.saturating_sub(prx) as f64 / dt) as u64,
-                        (st.tx_bytes.saturating_sub(ptx) as f64 / dt) as u64,
-                        (st.rx_pkts.saturating_sub(prxp) as f64 / dt) as u64,
-                        (st.tx_pkts.saturating_sub(ptxp) as f64 / dt) as u64,
-                        (st.game_pkts.saturating_sub(pgm) as f64 / dt) as u64,
-                        changed,
-                    )
-                } else {
-                    (0, 0, 0, 0, 0, true)
-                };
-            next_prev.insert(
-                ip_u32,
-                (
-                    st.rx_bytes,
-                    st.tx_bytes,
-                    st.rx_pkts,
-                    st.tx_pkts,
-                    st.game_pkts,
-                ),
-            );
-            let last_s = if active_now {
-                now_mono_s
-            } else {
-                self.client_last_seen_s
+        let rows = &mut self.rows;
+        rows.clear();
+        let clients_valid = clients.is_some();
+        if let Some(clients) = clients {
+            self.prev_clients.retain(|ip, _| clients.contains_key(ip));
+            let dt = (now_mono_s
+                - self
+                    .prev_client_time
+                    .replace(now_mono_s)
+                    .unwrap_or(now_mono_s))
+            .max(0.1);
+            for (&ip_u32, &st) in clients {
+                let (prev, last) = self
+                    .prev_clients
                     .get(&ip_u32)
                     .copied()
-                    .unwrap_or(now_mono_s)
-            };
-            next_last_seen_s.insert(ip_u32, last_s);
-            // In monitor mode the kernel timestamp can freeze. Counter activity
-            // above is the best local estimate of when this client was last seen.
-            let ago_s = (now_mono_s - last_s).max(0.0) as u64;
-            let pol = policies.get(&ip_u32).copied().unwrap_or_default();
-            rows.push(Row {
-                ip_u32,
-                rx_bps,
-                tx_bps,
-                rx_pps: crx_pps,
-                tx_pps: ctx_pps,
-                game_pps: gpps,
-                ago_s,
-                st,
-                pol,
-            });
+                    .unwrap_or((st, now_mono_s));
+                let changed = st.rx_bytes != prev.rx_bytes
+                    || st.tx_bytes != prev.tx_bytes
+                    || st.rx_pkts != prev.rx_pkts
+                    || st.tx_pkts != prev.tx_pkts;
+                let last_s = if changed { now_mono_s } else { last };
+                self.prev_clients.insert(ip_u32, (st, last_s));
+                let rate = |n: u64, old| (n.saturating_sub(old) as f64 / dt) as u64;
+                let rx_bps = rate(st.rx_bytes, prev.rx_bytes);
+                let tx_bps = rate(st.tx_bytes, prev.tx_bytes);
+                let crx_pps = rate(st.rx_pkts, prev.rx_pkts);
+                let ctx_pps = rate(st.tx_pkts, prev.tx_pkts);
+                let gpps = rate(st.game_pkts, prev.game_pkts);
+                let ago_s = (now_mono_s - last_s).max(0.0) as u64;
+                rows.push(Row {
+                    ip_u32,
+                    rx_bps,
+                    tx_bps,
+                    rx_pps: crx_pps,
+                    tx_pps: ctx_pps,
+                    game_pps: gpps,
+                    ago_s,
+                });
+            }
         }
-        self.prev_clients = next_prev;
-        self.client_last_seen_s = next_last_seen_s;
-        rows.sort_by(|a, b| {
-            (b.rx_bps + b.tx_bps)
-                .cmp(&(a.rx_bps + a.tx_bps))
-                .then_with(|| (b.st.rx_bytes + b.st.tx_bytes).cmp(&(a.st.rx_bytes + a.st.tx_bytes)))
+        let observed_clients = rows.len();
+        let rank = |r: &Row| {
+            (
+                std::cmp::Reverse(r.rx_bps.saturating_add(r.tx_bps)),
+                r.ip_u32,
+            )
+        };
+        if rows.len() > 64 {
+            rows.select_nth_unstable_by_key(64, rank);
+            rows.truncate(64);
+        }
+        rows.sort_unstable_by_key(rank);
+        let returned_clients = rows.len();
+        let history_span_ms = self.history.front().map_or(0, |first| {
+            ((now_mono_s - first.time_s) * 1000.0).round() as u64
         });
-
-        let mut out = String::with_capacity(2048 + self.history.len() * 32 + rows.len() * 240);
+        let out = &mut self.output;
+        out.clear();
+        out.reserve(4096 + HISTORY_CAP * 48 + returned_clients * 384);
         let _ = write!(
             out,
-            "{{\"ts\":{ts},\"uptime_s\":{uptime_s},\"pid\":{},\"iface\":\"{}\",\"config\":{{\"enabled\":{},\"dl_rate_bps\":{},\"ul_rate_bps\":{},\"eff_dl_bps\":{eff_dl_cap},\"eff_ul_bps\":{eff_ul_cap},\"game_prio\":{},\"game_reserve_pct\":{},\"game_active\":{},\"ecn_enabled\":{},\"burst_ms\":{}}},\"global\":{{\"dl_bps\":{dl_bps},\"ul_bps\":{ul_bps},\"peak_dl_bps\":{},\"peak_ul_bps\":{},\"rx_pps\":{rx_pps},\"tx_pps\":{tx_pps},\"game_pps\":{game_pps},\"peak_game_pps\":{},\"drop_pps\":{drop_pps},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"ack_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"per_ip_dl_dropped\":{},\"per_ip_ul_dropped\":{},\"global_dl_dropped\":{},\"global_ul_dropped\":{},\"ecn_marked\":{},\"bypassed_local\":{}}},\"proto\":{{\"tcp_bytes\":{},\"tcp_pkts\":{},\"udp_bytes\":{},\"udp_pkts\":{},\"icmp_pkts\":{},\"ipv6_bytes\":{},\"ipv6_pkts\":{}}},\"tiers\":{{\"p0_bytes\":{},\"p0_pkts\":{},\"media_bytes\":{},\"media_pkts\":{},\"p1_bytes\":{},\"p1_pkts\":{},\"p2_bytes\":{},\"p2_pkts\":{}}},\"pkt_sizes\":{{\"tiny\":{},\"small\":{},\"med\":{},\"large\":{}}},\"history\":[",
+            "{{\"stats_interval_ms\":{interval_ms},\"history_span_ms\":{history_span_ms},\"rates_valid\":{valid},\"wan_valid\":{wan_valid},\"clients_valid\":{clients_valid},\"observed_clients\":{observed_clients},\"returned_clients\":{returned_clients},\"ts\":{ts},\"uptime_s\":{uptime_s},\"pid\":{},\"iface\":\"{}\",\"config\":{{\"enabled\":{},\"dl_rate_bps\":{},\"ul_rate_bps\":{},\"eff_dl_bps\":{eff_dl_cap},\"eff_ul_bps\":{eff_ul_cap},\"game_prio\":{},\"game_reserve_pct\":{},\"game_active\":{},\"ecn_enabled\":{},\"burst_ms\":{}}},\"global\":{{\"dl_bps\":{dl_bps},\"ul_bps\":{ul_bps},\"peak_dl_bps\":{},\"peak_ul_bps\":{},\"rx_pps\":{rx_pps},\"tx_pps\":{tx_pps},\"game_pps\":{game_pps},\"peak_game_pps\":{},\"drop_pps\":{drop_pps},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"ack_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"per_ip_dl_dropped\":{},\"per_ip_ul_dropped\":{},\"global_dl_dropped\":{},\"global_ul_dropped\":{},\"ecn_marked\":{},\"bypassed_local\":{}}},\"proto\":{{\"tcp_bytes\":{},\"tcp_pkts\":{},\"udp_bytes\":{},\"udp_pkts\":{},\"icmp_pkts\":{},\"ipv6_bytes\":{},\"ipv6_pkts\":{}}},\"tiers\":{{\"p0_bytes\":{},\"p0_pkts\":{},\"media_bytes\":{},\"media_pkts\":{},\"p1_bytes\":{},\"p1_pkts\":{},\"p2_bytes\":{},\"p2_pkts\":{}}},\"pkt_sizes\":{{\"tiny\":{},\"small\":{},\"med\":{},\"large\":{}}},\"history\":[",
             std::process::id(),
             json_esc(iface),
             cfg.enabled,
@@ -407,6 +442,14 @@ impl RateTracker {
             mwan.flow_dl_bps,
             mwan.flow_ul_bps,
         );
+        let _=write!(out,"\"probe_sequence\":{},\"probe_ok\":{},\"reflectors_covered\":{},\"reflector_failures\":{{",lat.sequence,lat.last_ok,lat.covered);
+        for (i, (ip, n)) in lat.failures.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{ip}\":{n}");
+        }
+        out.push_str("},");
         if let Some(tsnap) = tuner {
             let _ = write!(
                 out,
@@ -440,12 +483,17 @@ impl RateTracker {
         }
         out.push_str("\"clients\":[");
 
-        for (i, r) in rows.iter().take(64).enumerate() {
+        // Materialize policy and lifetime fields only for the selected clients.
+        let selected = rows
+            .iter()
+            .filter_map(|r| Some((r, clients?.get(&r.ip_u32)?)));
+        for (i, (r, st)) in selected.enumerate() {
+            let pol = policies.get(&r.ip_u32).copied().unwrap_or_default();
             if i > 0 {
                 out.push(',');
             }
             let ip = Ipv4Addr::from(r.ip_u32);
-            let prio_str = match r.pol.priority {
+            let prio_str = match pol.priority {
                 PRIO_GAMING_VIP => "gaming",
                 PRIO_BULK_LOW => "bulk",
                 _ => "normal",
@@ -453,38 +501,28 @@ impl RateTracker {
             let _ = write!(
                 out,
                 "{{\"ip\":\"{ip}\",\"prio\":\"{prio_str}\",\"dl_cap_bps\":{},\"ul_cap_bps\":{},\"rx_bps\":{},\"tx_bps\":{},\"rx_pps\":{},\"tx_pps\":{},\"game_pps\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"rx_pkts\":{},\"tx_pkts\":{},\"game_pkts\":{},\"game_bytes\":{},\"tcp_pkts\":{},\"udp_pkts\":{},\"dl_dropped\":{},\"ul_dropped\":{},\"ago_s\":{}}}",
-                r.pol.dl_rate_bps,
-                r.pol.ul_rate_bps,
+                pol.dl_rate_bps,
+                pol.ul_rate_bps,
                 r.rx_bps,
                 r.tx_bps,
                 r.rx_pps,
                 r.tx_pps,
                 r.game_pps,
-                r.st.rx_bytes,
-                r.st.tx_bytes,
-                r.st.rx_pkts,
-                r.st.tx_pkts,
-                r.st.game_pkts,
-                r.st.game_bytes,
-                r.st.tcp_pkts,
-                r.st.udp_pkts,
-                r.st.dl_dropped,
-                r.st.ul_dropped,
+                st.rx_bytes,
+                st.tx_bytes,
+                st.rx_pkts,
+                st.tx_pkts,
+                st.game_pkts,
+                st.game_bytes,
+                st.tcp_pkts,
+                st.udp_pkts,
+                st.dl_dropped,
+                st.ul_dropped,
                 r.ago_s,
             );
         }
         out.push_str("]}\n");
-        (
-            out,
-            dl_bps,
-            ul_bps,
-            rx_pps.saturating_add(tx_pps),
-            if game_active {
-                GameActivity::Active
-            } else {
-                GameActivity::Idle
-            },
-        )
+        out
     }
 }
 
@@ -548,8 +586,80 @@ mod tests {
     }
 
     #[test]
+    fn recovery_spans_missing_read_and_keeps_only_top_64() {
+        let mut tracker = RateTracker::default();
+        let cfg = GlobalConfig::default();
+        let mut gs = GlobalState::default();
+        let mut clients = HashMap::new();
+        let policies = HashMap::new();
+        let lat = LatencySnapshot::default();
+        let ar = crate::autorate::AutoRateController::new(Default::default()).status();
+        let mwan = MwanSyncSnapshot::default();
+        for t in [0, 1, 2] {
+            gs.total_rx_bytes = 1_000_000_000 + t * 10_000_000;
+            for ip in 1..=512 {
+                clients.insert(
+                    ip,
+                    ClientState {
+                        rx_bytes: gs.total_rx_bytes,
+                        ..Default::default()
+                    },
+                );
+            }
+            let json = tracker.render_json(Telemetry {
+                iface: "br-lan",
+                uptime_s: t,
+                now_mono_s: t as f64,
+                cfg: &cfg,
+                gs: &gs,
+                policies: &policies,
+                clients: (t != 1).then_some(&clients),
+                interval_ms: 1000,
+                lat: &lat,
+                ar: &ar,
+                mwan: &mwan,
+                tuner: None,
+                nss_qdisc: None,
+                wan_totals: None,
+            });
+            if t == 1 {
+                assert!(json.contains("\"clients_valid\":false"));
+            } else {
+                assert!(json.contains("\"observed_clients\":512,\"returned_clients\":64"));
+                assert!(json.contains("\"ip\":\"0.0.0.64\""));
+                assert!(!json.contains("\"ip\":\"0.0.0.65\""));
+                if t == 2 {
+                    assert_eq!(json.matches("\"rx_bps\":10000000,").count(), 64);
+                }
+            }
+        }
+        println!(
+            "Q07 512 observed, 64 returned, reusable JSON capacity {} B",
+            tracker.output.capacity()
+        );
+        let mut control = RateTracker::default();
+        gs.total_rx_bytes = 1_000_000_000;
+        control.sample(&cfg, &gs, 0.0, None);
+        gs.total_rx_bytes = 1_020_000_000;
+        let recovered = control.sample(&cfg, &gs, 2.0, None);
+        assert_eq!(recovered.dl_bps, 10_000_000);
+        assert_eq!(
+            (
+                control.output.capacity(),
+                control.rows.capacity(),
+                control.history.capacity()
+            ),
+            (0, 0, 0)
+        );
+        println!(
+            "Q06 1 GB -> missing -> 1.02 GB: {} B/s over two seconds",
+            recovered.dl_bps
+        );
+    }
+
+    #[test]
     fn monitor_mode_ago_s_tracks_counter_activity() {
-        let mut tracker = RateTracker::new();
+        let mut tracker = RateTracker::default();
         let cfg = GlobalConfig::default(); // dl_rate_bps == 0, ul_rate_bps == 0
         let policies = HashMap::new();
         let lat = LatencySnapshot::default();
@@ -581,30 +691,33 @@ mod tests {
         };
 
         let mut render = |uptime_s, now_mono_s, gs: &GlobalState, st| {
-            tracker.render_json(Telemetry {
-                iface: "br-lan",
-                uptime_s,
-                now_mono_s,
-                cfg: &cfg,
-                gs,
-                policies: &policies,
-                clients: &[(ip, st)],
-                lat: &lat,
-                ar: &ar,
-                mwan: &mwan,
-                tuner: None,
-                nss_qdisc: None,
-                wan_totals: None,
-            })
+            tracker
+                .render_json(Telemetry {
+                    iface: "br-lan",
+                    uptime_s,
+                    now_mono_s,
+                    cfg: &cfg,
+                    gs,
+                    policies: &policies,
+                    clients: Some(&HashMap::from([(ip, st)])),
+                    interval_ms: 1000,
+                    lat: &lat,
+                    ar: &ar,
+                    mwan: &mwan,
+                    tuner: None,
+                    nss_qdisc: None,
+                    wan_totals: None,
+                })
+                .to_owned()
         };
-        assert_eq!(render(1, 10.0, &gs, st).4, GameActivity::Active);
-        assert_eq!(render(4, 13.0, &gs, st).4, GameActivity::Idle);
+        assert!(render(1, 10.0, &gs, st).contains("\"game_active\":true"));
+        assert!(render(4, 13.0, &gs, st).contains("\"game_active\":false"));
 
         // Advance kernel global clock (e.g. from a game packet on another client) while monitor-mode st.last_seen_ns stays frozen.
         gs.last_now_ns = 100_000_000_000;
         st.rx_bytes = 2500;
         st.rx_pkts = 2;
-        let (j_active, ..) = render(91, 100.0, &gs, st);
+        let j_active = render(91, 100.0, &gs, st);
         assert!(
             j_active.contains("\"ago_s\":0"),
             "active client must report ago_s=0, got: {j_active}"
@@ -612,7 +725,7 @@ mod tests {
 
         // Idle for 7 seconds with no counter change -> ago_s advances to 7.
         gs.last_now_ns = 107_000_000_000;
-        let (j_idle, ..) = render(98, 107.0, &gs, st);
+        let j_idle = render(98, 107.0, &gs, st);
         assert!(
             j_idle.contains("\"ago_s\":7"),
             "idle client must report ago_s=7, got: {j_idle}"

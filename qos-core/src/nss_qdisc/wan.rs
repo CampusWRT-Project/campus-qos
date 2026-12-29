@@ -1,45 +1,7 @@
+use crate::mwan_snapshot::{valid_dev as is_valid_dev_token, MwanSnapshot};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
-
-fn is_valid_dev_token(dev: &str) -> bool {
-    !dev.is_empty()
-        && dev.len() <= 15
-        && dev != "."
-        && !dev.starts_with('-')
-        && !dev.contains("..")
-        && dev
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
-}
-
-fn parse_mwan_wan_devs(raw_json: &str) -> Vec<String> {
-    let head = raw_json.split("\"wans\":").next().unwrap_or(raw_json);
-    if !head.contains("\"enabled\":true") {
-        return Vec::new();
-    }
-    let Some(wans_part) = raw_json.split("\"wans\":").nth(1) else {
-        return Vec::new();
-    };
-    let mut devs = BTreeSet::new();
-    for obj in wans_part.split('{').skip(1) {
-        let entry = obj.split('}').next().unwrap_or(obj);
-        if entry.contains("\"enabled\":false") {
-            continue;
-        }
-        if let Some(idx) = entry.find("\"dev\":\"") {
-            let after = &entry[idx + 7..];
-            if let Some(end) = after.find('"') {
-                let dev = &after[..end];
-                if is_valid_dev_token(dev) {
-                    devs.insert(dev.to_string());
-                }
-            }
-        }
-    }
-    devs.into_iter().collect()
-}
 
 fn parse_default_route_devs(proc_route: &str) -> Vec<String> {
     let mut devs = BTreeSet::new();
@@ -67,22 +29,16 @@ fn parse_default_route_devs(proc_route: &str) -> Vec<String> {
     devs.into_iter().collect()
 }
 
-pub(super) fn discover_wan_devs(mwan_stats_path: &Path) -> Vec<String> {
-    let fresh = fs::metadata(mwan_stats_path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|mt| mt.elapsed().ok())
-        .is_some_and(|age| age <= Duration::from_secs(15));
-    if fresh {
-        if let Ok(raw) = fs::read_to_string(mwan_stats_path) {
-            let devs: Vec<String> = parse_mwan_wan_devs(&raw)
-                .into_iter()
-                .filter(|d| Path::new(&format!("/sys/class/net/{d}")).exists())
-                .collect();
-            if !devs.is_empty() {
-                return devs;
-            }
+pub(super) fn discover_wan_devs(snapshot: Option<&MwanSnapshot>) -> Vec<String> {
+    if let Some(s) = snapshot {
+        if s.devices
+            .iter()
+            .all(|d| Path::new(&format!("/sys/class/net/{d}")).exists())
+        {
+            return s.devices.clone();
         }
+        // Do not silently shape a subset when one configured interface is missing.
+        return Vec::new();
     }
     if let Ok(route) = fs::read_to_string("/proc/net/route") {
         return parse_default_route_devs(&route);
@@ -213,11 +169,10 @@ mod tests {
 
     #[test]
     fn parses_wan_devs_from_mwan_stats_and_proc_route() {
-        let json = r#"{"ts":1,"enabled":true,"wans":[{"slot":0,"dev":"mdw1"},{"slot":1,"dev":"mdm2"},{"slot":2,"dev":"mdm3"}]}"#;
-        assert_eq!(
-            parse_mwan_wan_devs(json),
-            vec!["mdm2".to_string(), "mdm3".to_string(), "mdw1".to_string()]
-        );
+        let json = r#"{"ts":1,"mode":"weighted","enabled":true,"global":{"healthy_wans":2,"configured_wans":3},"wans":[{"dev":"mdw1","enabled":true,"up":true},{"dev":"mdm2","enabled":true,"up":false},{"dev":"mdm3","enabled":true,"up":true}]}"#;
+        let view = MwanSnapshot::parse(json, 1, std::time::Duration::ZERO).unwrap();
+        assert_eq!(view.devices, ["mdm2", "mdm3", "mdw1"]);
+        assert_eq!(view.healthy_devices, ["mdm3", "mdw1"]);
 
         let route = "\
 Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask

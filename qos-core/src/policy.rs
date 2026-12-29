@@ -63,7 +63,7 @@ pub fn kbps_bytes_to_bps(kb_per_sec: u64) -> u64 {
 /// client 192.168.100.208 20000 5000 bulk
 /// ```
 /// (client download/upload caps are in KB/s; 0 = unlimited)
-pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
+pub fn parse_policy_str(raw: &str) -> Result<LoadedPolicy, String> {
     let mut out = LoadedPolicy::default();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -71,9 +71,6 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("client ") {
-            if out.clients.len() >= 256 {
-                continue;
-            }
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() >= 3 {
                 if let Ok(ip) = parts[0].parse::<Ipv4Addr>() {
@@ -84,6 +81,10 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                         "bulk" | "low" | "2" => PRIO_BULK_LOW,
                         _ => PRIO_NORMAL,
                     };
+                    if dl_kbps == 0 && ul_kbps == 0 && prio == PRIO_NORMAL {
+                        out.clients.remove(&u32::from(ip));
+                        continue;
+                    }
                     out.clients.insert(
                         u32::from(ip),
                         ClientPolicy {
@@ -133,7 +134,7 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                 "game_ports" => {
                     for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
                         let t = tok.trim();
-                        if t.is_empty() || out.custom_ports.len() >= 256 {
+                        if t.is_empty() {
                             continue;
                         }
                         if let Some((p_str, port_str)) = t.split_once(':') {
@@ -153,14 +154,11 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                         } else if let Ok(port) = t.parse::<u16>() {
                             if port > 0 {
                                 let keys = [custom_port_key(17, port), custom_port_key(6, port)];
-                                let needed = keys
-                                    .iter()
-                                    .filter(|k| !out.custom_ports.contains(k))
-                                    .count();
-                                if out.custom_ports.len() + needed <= 256 {
-                                    out.custom_ports.extend(keys);
-                                }
+                                out.custom_ports.extend(keys);
                             }
+                        }
+                        if out.custom_ports.len() > 256 {
+                            return Err("game_ports exceeds 256 protocol/port keys".into());
                         }
                     }
                 }
@@ -174,28 +172,16 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                 }
                 "autorate" => out.autorate.enabled = val == "1" || val == "true",
                 "dl_min_mbps" => {
-                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(20.0));
-                    if v > 0 {
-                        out.autorate.dl_min_bps = v;
-                    }
+                    out.autorate.dl_min_bps = mbps_to_bps(val.parse().unwrap_or_default())
                 }
                 "dl_max_mbps" => {
-                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(500.0));
-                    if v > 0 {
-                        out.autorate.dl_max_bps = v;
-                    }
+                    out.autorate.dl_max_bps = mbps_to_bps(val.parse().unwrap_or_default())
                 }
                 "ul_min_mbps" => {
-                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(10.0));
-                    if v > 0 {
-                        out.autorate.ul_min_bps = v;
-                    }
+                    out.autorate.ul_min_bps = mbps_to_bps(val.parse().unwrap_or_default())
                 }
                 "ul_max_mbps" => {
-                    let v = mbps_to_bps(val.parse::<f64>().unwrap_or(100.0));
-                    if v > 0 {
-                        out.autorate.ul_max_bps = v;
-                    }
+                    out.autorate.ul_max_bps = mbps_to_bps(val.parse().unwrap_or_default())
                 }
                 "rtt_thresh_ms" => {
                     out.autorate.rtt_thresh_ms = val
@@ -221,13 +207,17 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
     if out.global.burst_horizon_ns == 0 {
         out.global.burst_horizon_ns = DEFAULT_BURST_HORIZON_NS;
     }
-    out
+    if out.clients.len() > 256 {
+        return Err("more than 256 distinct active clients".into());
+    }
+    out.autorate.validate()?;
+    Ok(out)
 }
 
 pub fn load_policy_file(path: &Path) -> Result<LoadedPolicy, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read policy {}: {e}", path.display()))?;
-    Ok(parse_policy_str(&raw))
+    parse_policy_str(&raw)
 }
 
 #[cfg(test)]
@@ -240,13 +230,44 @@ mod tests {
             .map(|p| format!("udp:{p}"))
             .collect::<Vec<_>>()
             .join(",");
+        assert!(parse_policy_str(&format!("game_ports={ports},300,tcp:400")).is_err());
         let policy = parse_policy_str(&format!(
-            "game_ports={ports},300,tcp:400\nrtt_thresh_ms=NaN"
-        ));
+            "game_ports={ports},tcp:400,tcp:400\nrtt_thresh_ms=NaN"
+        ))
+        .unwrap();
         assert_eq!(policy.custom_ports.len(), 256);
         assert!(!policy.custom_ports.contains(&custom_port_key(17, 300)));
         assert!(policy.custom_ports.contains(&custom_port_key(6, 400)));
         assert_eq!(policy.autorate.rtt_thresh_ms, 15.0);
+    }
+
+    #[test]
+    fn rejects_invalid_bounds_and_counts_only_effective_clients() {
+        for direction in ["dl", "ul"] {
+            for (min, max, ok) in [
+                (80, 20, false),
+                (0, 20, false),
+                (20, 0, false),
+                (20, 20, true),
+                (20, 80, true),
+            ] {
+                let cfg = format!("{direction}_min_mbps={min}\n{direction}_max_mbps={max}\n");
+                assert_eq!(parse_policy_str(&(cfg.clone() + "autorate=1")).is_ok(), ok);
+                assert!(parse_policy_str(&cfg).is_ok());
+            }
+        }
+        let mut cfg = (0..256)
+            .map(|i| format!("client 10.0.0.{i} 10 0 normal\n"))
+            .collect::<String>();
+        cfg.push_str("client 10.0.0.1 2500 625 gaming\n");
+        assert_eq!(
+            parse_policy_str(&cfg).unwrap().clients[&0x0a000001].ul_rate_bps,
+            625000
+        );
+        cfg.push_str("client 10.0.1.0 1 1 normal\n");
+        assert!(parse_policy_str(&cfg).is_err());
+        cfg.push_str("client 10.0.1.0 0 0 normal\n");
+        assert_eq!(parse_policy_str(&cfg).unwrap().clients.len(), 256);
     }
 
     #[test]
@@ -266,7 +287,7 @@ game_ports=udp:22000,tcp:14000,27015
 client 192.168.100.203 0 0 gaming
 client 192.168.100.208 20000 5000 bulk
 ";
-        let pol = parse_policy_str(txt);
+        let pol = parse_policy_str(txt).unwrap();
         assert_eq!(pol.global.enabled, 1);
         assert_eq!(
             pol.global.lan_ip_be,

@@ -19,12 +19,13 @@ mod marks;
 mod tc;
 mod wan;
 
+use crate::mwan_snapshot::MwanSnapshot;
 use marks::{
     apply_nft_ruleset, drop_nft_table, extract_fastlane_selectors, render_nft_ruleset, AppliedMarks,
 };
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tc::{
     apply_and_verify_tc_plan, build_tc_plan, calc_nss_params, remove_tree, root_available,
     tc_show_qdisc,
@@ -59,11 +60,53 @@ struct AppliedTree {
 pub enum SyncReason {
     Periodic,
     PolicyChanged,
+    UploadChanged,
+}
+
+#[derive(Default)]
+struct SyncSchedule {
+    last_check: Option<Duration>,
+    failure: Option<(String, Duration)>,
+}
+
+impl SyncSchedule {
+    fn due(&mut self, now: Duration, reason: SyncReason) -> bool {
+        if reason == SyncReason::PolicyChanged {
+            self.failure = None;
+        }
+        let periodic = self
+            .last_check
+            .is_none_or(|last| now.saturating_sub(last) >= SYNC_POLL_INTERVAL);
+        let retry = self
+            .failure
+            .as_ref()
+            .is_some_and(|(_, until)| now >= *until);
+        if periodic || retry || (reason != SyncReason::Periodic && self.failure.is_none()) {
+            self.last_check = Some(now);
+            return true;
+        }
+        false
+    }
+
+    fn ready(&mut self, now: Duration, dev: &str) -> bool {
+        if self
+            .failure
+            .as_ref()
+            .is_some_and(|(old, until)| old == dev && now < *until)
+        {
+            return false;
+        }
+        self.failure = None;
+        true
+    }
+
+    fn failed(&mut self, now: Duration, dev: String) {
+        self.failure = Some((dev, now + FAILURE_BACKOFF));
+    }
 }
 
 pub struct NssQdiscManager {
-    last_check: Option<Instant>,
-    backoff_until: Option<Instant>,
+    schedule: SyncSchedule,
     applied_tree: Option<AppliedTree>,
     applied_marks: Option<AppliedMarks>,
     yielded_external_dev: Option<String>,
@@ -75,8 +118,7 @@ pub struct NssQdiscManager {
 impl NssQdiscManager {
     pub fn new() -> Self {
         Self {
-            last_check: None,
-            backoff_until: None,
+            schedule: SyncSchedule::default(),
             applied_tree: None,
             applied_marks: None,
             yielded_external_dev: None,
@@ -134,29 +176,31 @@ impl NssQdiscManager {
     }
 
     /// Poll every five seconds or immediately after a policy change.
-    pub fn sync(&mut self, policy: &LoadedPolicy, reason: SyncReason) {
-        let force = reason == SyncReason::PolicyChanged;
-        let now = Instant::now();
-        if !force {
-            if let Some(last) = self.last_check {
-                if now.saturating_duration_since(last) < SYNC_POLL_INTERVAL {
-                    return;
-                }
-            }
+    pub fn sync(
+        &mut self,
+        policy: &LoadedPolicy,
+        reason: SyncReason,
+        now: Duration,
+        mwan: Option<&MwanSnapshot>,
+    ) {
+        if !self.schedule.due(now, reason) {
+            return;
         }
-        self.last_check = Some(now);
-
         let ecm_active = is_ecm_loaded();
         let qdisc_capable = ecm_active && is_nss_qdisc_loaded();
         self.ecm_active = ecm_active;
         self.qdisc_capable = qdisc_capable;
 
         let wan_devs = if ecm_active {
-            discover_wan_devs(&policy.mwan_sync.stats_path)
+            discover_wan_devs(mwan)
         } else {
             Vec::new()
         };
-        self.wan_leaf_devs = wan_devs.clone();
+        self.wan_leaf_devs = if wan_devs.is_empty() {
+            Vec::new()
+        } else {
+            mwan.map_or_else(|| wan_devs.clone(), |s| s.healthy_devices.clone())
+        };
 
         let ul_bps = policy.global.ul_rate_bps;
         let want_active =
@@ -169,13 +213,6 @@ impl NssQdiscManager {
             return;
         }
 
-        if let Some(until) = self.backoff_until {
-            if now < until && !force {
-                return;
-            }
-            self.backoff_until = None;
-        }
-
         let Some((phys_dev, lanes)) = resolve_shaping_point(&wan_devs) else {
             // Multiple independent non-DSA physical WANs without a shared conduit:
             // leave unshaped rather than shaping only one port asymmetrically.
@@ -184,6 +221,10 @@ impl NssQdiscManager {
             }
             return;
         };
+
+        if !self.schedule.ready(now, &phys_dev) {
+            return;
+        }
 
         // Release the old device before checking ownership on the new one.
         if self
@@ -244,7 +285,7 @@ impl NssQdiscManager {
                 );
                 self.applied_tree = None;
                 self.applied_marks = None;
-                self.backoff_until = Some(now + FAILURE_BACKOFF);
+                self.schedule.failed(now, phys_dev);
                 return;
             }
 
@@ -279,7 +320,7 @@ impl NssQdiscManager {
         } else {
             eprintln!("[qos-core] nss-qdisc: failed to apply nft lane marks, rolling back shaper on {phys_dev}");
             self.teardown();
-            self.backoff_until = Some(now + FAILURE_BACKOFF);
+            self.schedule.failed(now, phys_dev);
         }
     }
 
@@ -340,4 +381,41 @@ fn read_sysfs_u64(path: &str) -> Option<u64> {
     fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failing_installs_respect_backoff_across_changing_rates() {
+        let replay = |reason| {
+            let mut schedule = SyncSchedule::default();
+            let mut attempts = Vec::new();
+            let mut discovery = 0;
+            for tick in 0..=60 {
+                let now = Duration::from_secs(tick);
+                if schedule.due(now, reason) {
+                    discovery += 1;
+                    if schedule.ready(now, "wan") {
+                        attempts.push(1000 + tick);
+                        schedule.failed(now, "wan".into());
+                    }
+                }
+            }
+            (attempts, discovery)
+        };
+        let (forced, _) = replay(SyncReason::PolicyChanged);
+        let (rates, walks) = replay(SyncReason::UploadChanged);
+        assert_eq!(forced.len(), 61);
+        assert_eq!(rates, [1000, 1060]);
+        assert_eq!(walks, replay(SyncReason::Periodic).1);
+        println!("Q02 t=0..59 failed installs {} -> {}, newest rate {} at t=60, {walks} periodic discoveries through t=60",forced.len()-1,rates.len()-1,rates[1]);
+        let mut cooldown = SyncSchedule::default();
+        cooldown.failed(Duration::ZERO, "wan".into());
+        assert!(cooldown.ready(Duration::from_secs(1), "wan2"));
+        cooldown.failed(Duration::ZERO, "wan2".into());
+        assert!(cooldown.due(Duration::from_secs(2), SyncReason::PolicyChanged));
+        assert!(cooldown.ready(Duration::from_secs(2), "wan2"));
+    }
 }

@@ -8,6 +8,9 @@ pub(super) fn read_to_string_opt(path: &str) -> Option<String> {
 
 pub(super) fn write_sysctl(key_path: &str, val: &str) -> bool {
     let full = format!("/proc/sys/{key_path}");
+    if key_path.ends_with("rps_default_mask") {
+        return write_sysfs(&full, val);
+    }
     if let Ok(cur) = fs::read_to_string(&full) {
         if cur.trim() == val.trim() {
             return true;
@@ -28,9 +31,29 @@ pub(super) fn write_sysctl_min_u32(key_path: &str, min_val: u32) -> bool {
     fs::write(&full, format!("{min_val}\n")).is_ok()
 }
 
+pub(super) fn sysfs_matches(path: &str, current: &str, wanted: &str) -> bool {
+    if path.ends_with("rps_flow_cnt") {
+        return current.trim() == wanted;
+    }
+    // Linux prints comma-separated 32-bit words with leading zero padding.
+    fn words(mask: &str) -> Option<Vec<u32>> {
+        let mut v = mask
+            .trim()
+            .split(',')
+            .map(|s| u32::from_str_radix(s, 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        v.reverse();
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+        Some(v)
+    }
+    words(current).is_some_and(|v| Some(v) == words(wanted))
+}
+
 pub(super) fn write_sysfs(path: &str, val: &str) -> bool {
     if let Ok(cur) = fs::read_to_string(path) {
-        if cur.trim().eq_ignore_ascii_case(val.trim()) {
+        if sysfs_matches(path, &cur, val) {
             return true;
         }
     }

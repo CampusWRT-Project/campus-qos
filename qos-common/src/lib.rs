@@ -15,7 +15,7 @@ pub const GAME_ACTIVE_MIN_PPS: u32 = 20;
 pub const QOS_EBPF_ABI_VERSION: u32 = 2;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GlobalConfig {
     pub enabled: u32,
     pub lan_ip_be: u32,
@@ -66,7 +66,7 @@ pub struct FlowClock {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClientPolicy {
     /// Per-IP download cap in bytes/sec (0 = unlimited).
     pub dl_rate_bps: u64,

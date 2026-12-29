@@ -1,9 +1,8 @@
-use std::fs;
+use crate::mwan_snapshot::MwanSnapshot;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MWAN_STATS_PATH: &str = "/tmp/campus-mwan/mwan_stats.json";
-const MAX_STALE_SECS: u64 = 15;
+
 const MAX_SCALE_WANS: u32 = 24;
 
 #[derive(Clone, Debug)]
@@ -40,60 +39,15 @@ pub struct MwanSyncSnapshot {
     pub flow_ul_bps: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedMwanStats {
-    ts: u64,
-    enabled: bool,
-    mode: &'static str,
-    healthy_wans: u32,
-    configured_wans: u32,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateSource {
     Policy,
     AutoRate,
 }
 
-/// Polls `/tmp/campus-mwan/mwan_stats.json` (zero-dependency tmpfs read) and computes
-/// dynamically scaled aggregate rates (`base * healthy_wans` under `weighted` mode) plus
-/// optional single-line per-flow caps (`FLOW_CAP`) to prevent a single elephant flow from
-/// saturating one WAN link.
-pub fn poll_mwan_sync(
-    cfg: &MwanSyncConfig,
-    base_dl_bps: u64,
-    base_ul_bps: u64,
-    source: RateSource,
-) -> MwanSyncSnapshot {
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Use file mtime freshness as a monotonic-like guard against NTP clock jumps.
-    let mtime_fresh = fs::metadata(&cfg.stats_path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|mt| mt.elapsed().ok())
-        .is_some_and(|age| age.as_secs() <= MAX_STALE_SECS);
-    let raw = if mtime_fresh {
-        fs::read_to_string(&cfg.stats_path).ok()
-    } else {
-        None
-    };
-    compute_mwan_sync(
-        cfg,
-        raw.as_deref(),
-        now_unix,
-        base_dl_bps,
-        base_ul_bps,
-        source,
-    )
-}
-
 pub fn compute_mwan_sync(
     cfg: &MwanSyncConfig,
-    raw_json: Option<&str>,
-    now_unix: u64,
+    parsed: Option<&MwanSnapshot>,
     base_dl_bps: u64,
     base_ul_bps: u64,
     source: RateSource,
@@ -114,16 +68,9 @@ pub fn compute_mwan_sync(
         flow_ul_bps: 0,
     };
 
-    let Some(raw) = raw_json else {
+    let Some(parsed) = parsed else {
         return snap;
     };
-    let Some(parsed) = parse_mwan_stats_json(raw) else {
-        return snap;
-    };
-    if !parsed.enabled || now_unix.abs_diff(parsed.ts) > MAX_STALE_SECS {
-        return snap;
-    }
-
     snap.detected = true;
     snap.mode = parsed.mode;
     snap.healthy_wans = parsed.healthy_wans;
@@ -150,72 +97,12 @@ pub fn compute_mwan_sync(
     snap
 }
 
-fn parse_mwan_stats_json(raw: &str) -> Option<ParsedMwanStats> {
-    // Only inspect header + global object before `"wans":[` so per-WAN `"enabled"` fields
-    // never shadow top-level `"enabled"`.
-    let head = raw.split("\"wans\"").next().unwrap_or(raw);
-    let ts = extract_json_u64(head, "\"ts\"")?;
-    let enabled = extract_json_bool(head, "\"enabled\"").unwrap_or(false);
-    let mode_raw = extract_json_str(head, "\"mode\"").unwrap_or("failover");
-    let mode = match mode_raw {
-        "weighted" => "weighted",
-        "lowest_rtt" => "lowest_rtt",
-        "failover" => "failover",
-        _ => "failover",
-    };
-    let healthy_wans =
-        u32::try_from(extract_json_u64(head, "\"healthy_wans\"").unwrap_or(0)).ok()?;
-    let configured_wans =
-        u32::try_from(extract_json_u64(head, "\"configured_wans\"").unwrap_or(0)).ok()?;
-
-    Some(ParsedMwanStats {
-        ts,
-        enabled,
-        mode,
-        healthy_wans,
-        configured_wans,
-    })
-}
-
-fn find_value_after_key<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let idx = s.find(key)?;
-    let rest = &s[idx + key.len()..];
-    Some(rest.trim_start().strip_prefix(':')?.trim_start())
-}
-
-fn extract_json_u64(s: &str, key: &str) -> Option<u64> {
-    let rest = find_value_after_key(s, key)?;
-    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if end == 0 {
-        return None;
-    }
-    rest[..end].parse::<u64>().ok()
-}
-
-fn extract_json_bool(s: &str, key: &str) -> Option<bool> {
-    let rest = find_value_after_key(s, key)?;
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn extract_json_str<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let rest = find_value_after_key(s, key)?;
-    let inner = rest.strip_prefix('"')?;
-    let end = inner.find('"')?;
-    Some(&inner[..end])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE_3WAN_WEIGHTED: &str = r#"{"ts":1700000100,"uptime_s":42,"abi_version":2,"iface":"br-lan","enabled":true,"mode":"weighted","sticky_mode":"flow","global":{"healthy_wans":3,"configured_wans":3},"wans":[{"slot":0,"enabled":false,"up":true}]}"#;
-    const SAMPLE_2WAN_FAILOVER: &str = r#"{"ts":1700000100,"uptime_s":42,"enabled":true,"mode":"failover","global":{"healthy_wans":2,"configured_wans":2},"wans":[]}"#;
+    const SAMPLE_3WAN_WEIGHTED: &str = r#"{"ts":1700000100,"uptime_s":42,"abi_version":2,"iface":"br-lan","enabled":true,"mode":"weighted","sticky_mode":"flow","global":{"healthy_wans":3,"configured_wans":3},"wans":[{"dev":"wan","enabled":true,"up":true},{"dev":"wan2","enabled":true,"up":true},{"dev":"wan3","enabled":true,"up":true}]}"#;
+    const SAMPLE_2WAN_FAILOVER: &str = r#"{"ts":1700000100,"uptime_s":42,"enabled":true,"mode":"failover","global":{"healthy_wans":2,"configured_wans":2},"wans":[{"dev":"wan","enabled":true,"up":true},{"dev":"wan2","enabled":true,"up":true}]}"#;
 
     #[test]
     fn scales_bandwidth_and_sets_single_line_flow_cap_for_weighted_multiwan() {
@@ -229,8 +116,8 @@ mod tests {
 
         let snap = compute_mwan_sync(
             &cfg,
-            Some(SAMPLE_3WAN_WEIGHTED),
-            1700000105,
+            MwanSnapshot::parse(SAMPLE_3WAN_WEIGHTED, 1700000105, std::time::Duration::ZERO)
+                .as_ref(),
             base_dl,
             base_ul,
             RateSource::Policy,
@@ -253,8 +140,8 @@ mod tests {
         };
         let snap = compute_mwan_sync(
             &cfg,
-            Some(SAMPLE_3WAN_WEIGHTED),
-            1700000101,
+            MwanSnapshot::parse(SAMPLE_3WAN_WEIGHTED, 1700000101, std::time::Duration::ZERO)
+                .as_ref(),
             50,
             30,
             RateSource::AutoRate,
@@ -277,8 +164,8 @@ mod tests {
         // Failover mode: only 1 active WAN carries traffic at a time
         let fo = compute_mwan_sync(
             &cfg_on,
-            Some(SAMPLE_2WAN_FAILOVER),
-            1700000102,
+            MwanSnapshot::parse(SAMPLE_2WAN_FAILOVER, 1700000102, std::time::Duration::ZERO)
+                .as_ref(),
             base_dl,
             base_ul,
             RateSource::Policy,
@@ -291,8 +178,8 @@ mod tests {
         // Stale stats (>15s old): treated as not running
         let stale = compute_mwan_sync(
             &cfg_on,
-            Some(SAMPLE_3WAN_WEIGHTED),
-            1700000200,
+            MwanSnapshot::parse(SAMPLE_3WAN_WEIGHTED, 1700000200, std::time::Duration::ZERO)
+                .as_ref(),
             base_dl,
             base_ul,
             RateSource::Policy,
@@ -310,8 +197,8 @@ mod tests {
         };
         let off = compute_mwan_sync(
             &cfg_off,
-            Some(SAMPLE_3WAN_WEIGHTED),
-            1700000105,
+            MwanSnapshot::parse(SAMPLE_3WAN_WEIGHTED, 1700000105, std::time::Duration::ZERO)
+                .as_ref(),
             base_dl,
             base_ul,
             RateSource::Policy,

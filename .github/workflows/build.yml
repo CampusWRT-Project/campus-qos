@@ -72,19 +72,56 @@ jobs:
 
       - name: Compile qos-ebpf bytecode
         run: |
-          if [ -f openwrt/campus-qos/files/qos-ebpf ]; then
-            COMMITTED_SHA="$(sha256sum openwrt/campus-qos/files/qos-ebpf | awk '{print $1}')"
-          else
-            COMMITTED_SHA=""
-          fi
+          set -euo pipefail
+          # xtask replaces the packaged ELF. Preserve the tracked object first.
+          committed="$RUNNER_TEMP/qos-ebpf.committed"
+          built=qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
+          cp openwrt/campus-qos/files/qos-ebpf "$committed"
           cargo +stable run --locked -p xtask -- build-ebpf --release
-          file qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
-          ls -lh qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
-          BUILT_SHA="$(sha256sum qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf | awk '{print $1}')"
-          echo "Built qos-ebpf SHA256:     ${BUILT_SHA}"
-          echo "Committed qos-ebpf SHA256: ${COMMITTED_SHA}"
-          if [ -n "$COMMITTED_SHA" ] && [ "$BUILT_SHA" != "$COMMITTED_SHA" ]; then
-            echo "::warning::Committed openwrt/campus-qos/files/qos-ebpf differs from freshly built bytecode; update it before OpenWrt packaging."
+          cmp "$built" openwrt/campus-qos/files/qos-ebpf
+          sha256sum "$committed" "$built"
+          python3 -m pip install --target "$RUNNER_TEMP/elf" pyelftools==0.32
+          PYTHONPATH="$RUNNER_TEMP/elf" python3 - "$committed" "$built" <<'PY'
+          import struct
+          import sys
+          from elftools.elf.elffile import ELFFile
+
+          # Legacy Aya map definitions: type, key bytes, value bytes, capacity, flags, id, pinning.
+          required = {
+              "CLIENT_POLICY", "CLIENT_STATE", "CUSTOM_PORTS", "FLOW_CAP", "FLOW_CLOCK",
+              "GAME_PPS", "GLOBAL_CFG", "GLOBAL_CLOCK", "GLOBAL_STATS", "OPT_FLAGS", "SCRATCH",
+          }
+
+          def contract(path):
+              with open(path, "rb") as f:
+                  elf = ELFFile(f)
+                  if elf["e_machine"] != "EM_BPF" or not elf.little_endian or elf["e_type"] != "ET_REL":
+                      sys.exit(f"{path} is not a little-endian BPF object")
+                  data = elf.get_section_by_name("maps").data()
+                  maps = {}
+                  programs = set()
+                  for sym in elf.get_section_by_name(".symtab").iter_symbols():
+                      idx = sym["st_shndx"]
+                      if not isinstance(idx, int) or sym["st_info"]["bind"] != "STB_GLOBAL":
+                          continue
+                      section = elf.get_section(idx).name
+                      if section == "classifier" and sym["st_info"]["type"] == "STT_FUNC" and sym["st_size"]:
+                          programs.add(sym.name)
+                      if section == "maps":
+                          if sym["st_size"] != 28 or sym.name in maps or sym["st_info"]["type"] != "STT_OBJECT":
+                              sys.exit(f"Invalid map definition in {path}: {sym.name}")
+                          maps[sym.name] = struct.unpack_from("<7I", data, sym["st_value"])
+                  if programs != {"qos_lan_egress", "qos_lan_ingress"} or maps.keys() != required:
+                      sys.exit(f"Invalid classifiers or map names in {path}: {programs} {maps.keys()}")
+                  return maps
+
+          tracked, built = map(contract, sys.argv[1:])
+          if tracked != built:
+              sys.exit(f"eBPF map contract mismatch: {tracked} != {built}")
+          print(f"Both TC classifiers and {len(built)} map contracts match")
+          PY
+          if ! cmp -s "$committed" "$built"; then
+            echo "::warning::Bytecode differs despite matching map contracts. Review the tracked ELF before packaging."
           fi
 
       - name: Upload qos-ebpf artifact

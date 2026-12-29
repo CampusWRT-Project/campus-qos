@@ -19,7 +19,7 @@ use system::{
     read_to_string_opt, write_sysctl, write_sysctl_min_u32, write_sysfs,
 };
 use topology::{
-    choose_irq_migration, compute_cpu_loads, format_cpumask, parse_proc_interrupts,
+    choose_irq_migration, compute_cpu_loads, format_cpumask, interrupt_cpus, parse_proc_interrupts,
     parse_proc_stat, plan_initial_irqs, CpuTimes, NicInfo, NicKind,
 };
 
@@ -160,9 +160,18 @@ fn xps_mask(cpus: &[usize], queue: usize, queues: usize) -> String {
     format_cpumask(&cpus[queue * n / queues..(queue + 1) * n / queues])
 }
 
+fn queue_flows(entries: usize, queues: usize) -> usize {
+    (entries / queues.max(1))
+        .clamp(512, 4096)
+        .next_power_of_two()
+}
+
 impl AdaptiveTuner {
     pub fn init() -> Self {
-        let cpus = detect_online_cpus();
+        let cpus = read_to_string_opt("/proc/interrupts")
+            .as_deref()
+            .and_then(interrupt_cpus)
+            .unwrap_or_else(detect_online_cpus);
         let ram_mb = detect_ram_mb();
         let nss_active = detect_nss_offload();
         let sysctl_profile = select_sysctl_profile(ram_mb, cpus.len());
@@ -329,7 +338,7 @@ impl AdaptiveTuner {
         };
         let irqs = {
             let pairs = self.nic_name_pairs();
-            parse_proc_interrupts(&content, self.cpus.len(), &pairs)
+            parse_proc_interrupts(&content, &self.cpus, &pairs)
         };
         let nss_q_irqs: HashSet<u32> = irqs
             .iter()
@@ -357,7 +366,7 @@ impl AdaptiveTuner {
     }
 
     fn apply_xps_steering(&self) {
-        if self.cpus.len() < 2 {
+        if self.cpus.is_empty() {
             return;
         }
         for nic in &self.nics {
@@ -375,7 +384,7 @@ impl AdaptiveTuner {
 
     fn apply_rps_rfs(&self) {
         let n = self.cpus.len();
-        if n < 2 {
+        if n == 0 {
             return;
         }
         let steer_nics: Vec<&NicInfo> = self
@@ -389,9 +398,10 @@ impl AdaptiveTuner {
             .map(|nic| nic.rx_queues)
             .sum::<usize>()
             .max(1);
-        let per_q_flows = (self.sysctl_profile.rps_sock_flow_entries as usize
-            / total_soft_rx_queues)
-            .clamp(512, 4096);
+        let per_q_flows = queue_flows(
+            self.sysctl_profile.rps_sock_flow_entries as usize,
+            total_soft_rx_queues,
+        );
 
         let all_mask = format_cpumask(&self.cpus);
         for nic in steer_nics {
@@ -439,7 +449,7 @@ impl AdaptiveTuner {
         if let Some(intr) = read_to_string_opt("/proc/interrupts") {
             let samples = {
                 let pairs = self.nic_name_pairs();
-                parse_proc_interrupts(&intr, self.cpus.len(), &pairs)
+                parse_proc_interrupts(&intr, &self.cpus, &pairs)
             };
             self.prev_irq_counts.clear();
             for s in samples {
@@ -464,9 +474,31 @@ impl AdaptiveTuner {
             .unwrap_or(5.0);
         self.prev_poll_at = Some(now);
 
+        let interrupts = read_to_string_opt("/proc/interrupts");
+        let online = interrupts
+            .as_deref()
+            .and_then(interrupt_cpus)
+            .unwrap_or_else(detect_online_cpus);
+        let topology_changed = online != self.cpus;
+        if topology_changed {
+            self.cpus = online;
+            self.prev_cpu_times.clear();
+            self.prev_irq_counts.clear();
+            self.irq_kind_cpu.clear();
+            self.irq_cpu_map.clear();
+            self.locked_irqs.clear();
+            self.unmovable_irqs.clear();
+            self.sysctl_profile = select_sysctl_profile(self.ram_mb, self.cpus.len());
+            write_sysctl(
+                "net/core/rps_sock_flow_entries",
+                &self.sysctl_profile.rps_sock_flow_entries.to_string(),
+            );
+            self.apply_initial_irq_spread();
+        }
+
         // 1. Periodic NIC topology rescan + self-healing RPS/XPS/NSS-IRQ reconciliation
         //    (picks up late-loaded NSS/ECM dataplanes, new macvlan/Wi-Fi interfaces, and heals packet-steering resets)
-        if now.duration_since(self.last_topo_scan) >= TOPO_RESCAN_INTERVAL {
+        if topology_changed || now.duration_since(self.last_topo_scan) >= TOPO_RESCAN_INTERVAL {
             self.last_topo_scan = now;
             self.nics = discover_nics();
             if !self.nss_active && detect_nss_offload() {
@@ -497,7 +529,8 @@ impl AdaptiveTuner {
         // 2. Sample per-CPU busy% and softirq%
         let loads = if let Some(stat) = read_to_string_opt("/proc/stat") {
             let curr = parse_proc_stat(&stat);
-            let loads = compute_cpu_loads(&self.prev_cpu_times, &curr);
+            let mut loads = compute_cpu_loads(&self.prev_cpu_times, &curr);
+            loads.retain(|cpu| self.cpus.contains(&cpu.cpu_id));
             self.prev_cpu_times.clear();
             for ct in curr {
                 self.prev_cpu_times.insert(ct.cpu_id, ct);
@@ -569,10 +602,10 @@ impl AdaptiveTuner {
 
         // 5. Load-driven live IRQ rebalancing across CPUs (with cooldown)
         if self.cpus.len() >= 2 {
-            if let Some(intr) = read_to_string_opt("/proc/interrupts") {
+            if let Some(intr) = interrupts {
                 let samples = {
                     let pairs = self.nic_name_pairs();
-                    parse_proc_interrupts(&intr, self.cpus.len(), &pairs)
+                    parse_proc_interrupts(&intr, &self.cpus, &pairs)
                 };
                 let mut irq_rates = Vec::with_capacity(samples.len());
                 for s in &samples {
@@ -665,6 +698,37 @@ mod tests {
         assert_eq!(mid.rps_sock_flow_entries, 8192);
         assert_eq!(high.netdev_max_backlog, 8192);
         assert_eq!(high.rps_sock_flow_entries, 32768);
+    }
+
+    #[test]
+    fn rounded_rfs_and_padded_masks_survive_rescans() {
+        let replay = |wanted: usize| {
+            let mut queues = [4096usize; 3];
+            let mut writes = 0;
+            for _ in 0..10 {
+                for q in &mut queues {
+                    if !system::sysfs_matches("rps_flow_cnt", &q.to_string(), &wanted.to_string()) {
+                        *q = wanted.next_power_of_two();
+                        writes += 1;
+                    }
+                }
+            }
+            writes
+        };
+        let before = replay(8192 / 3);
+        let after = replay(queue_flows(8192, 3));
+        assert_eq!((before, after), (30, 0));
+        println!("Q05 ten fake-sysfs rescans {before} -> {after} redundant RFS writes");
+        assert!(system::sysfs_matches(
+            "rps_cpus",
+            "00000000,00000002,00000005",
+            &format_cpumask(&[0, 2, 33])
+        ));
+        assert!(!system::sysfs_matches(
+            "smp_affinity",
+            "2,00000000,00000005",
+            "2,5"
+        ));
     }
 
     #[test]

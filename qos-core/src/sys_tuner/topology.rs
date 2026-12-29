@@ -230,26 +230,29 @@ pub fn classify_irq_desc(desc: &str, nic_names: &[(&str, NicKind)]) -> Option<Ni
     None
 }
 
-/// Parses `/proc/interrupts` into network-only `IrqSample` rows.
+pub(super) fn interrupt_cpus(content: &str) -> Option<Vec<usize>> {
+    let ids = content
+        .lines()
+        .next()?
+        .split_whitespace()
+        .map(|token| token.strip_prefix("CPU")?.parse().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!ids.is_empty() && ids.windows(2).all(|p| p[0] < p[1])).then_some(ids)
+}
+
+/// Discard the sample if a hotplug raced topology discovery.
 pub fn parse_proc_interrupts(
     content: &str,
-    cpu_count: usize,
+    cpus: &[usize],
     nic_names: &[(&str, NicKind)],
 ) -> Vec<IrqSample> {
     let mut out = Vec::new();
-    let mut header_cpus = cpu_count;
-    for (idx, line) in content.lines().enumerate() {
+    if interrupt_cpus(content).as_deref() != Some(cpus) {
+        return out;
+    }
+    let header_cpus = cpus.len();
+    for line in content.lines().skip(1) {
         let trimmed = line.trim();
-        if idx == 0 {
-            let cols = trimmed
-                .split_whitespace()
-                .filter(|s| s.starts_with("CPU"))
-                .count();
-            if cols > 0 {
-                header_cpus = cols;
-            }
-            continue;
-        }
         let Some((irq_part, rest)) = trimmed.split_once(':') else {
             continue;
         };
@@ -418,6 +421,33 @@ cpu2 1 2 x 3 4 5 6 7 8
                 softirq: 1
             }]
         );
+    }
+
+    #[test]
+    fn interrupt_header_tracks_hotplug_and_sparse_ids() {
+        for header in [
+            "CPU0 CPU1 CPU2 CPU3",
+            "CPU0 CPU2 CPU3",
+            "CPU0 CPU1 CPU2 CPU3",
+        ] {
+            let cpus = interrupt_cpus(header).unwrap();
+            let counts = if cpus.len() == 3 {
+                "0 90 0"
+            } else {
+                "0 0 90 0"
+            };
+            let intr = format!("{header}\n15: {counts} eth0");
+            let rows = parse_proc_interrupts(&intr, &cpus, &[]);
+            let busy = rows[0].counts.iter().position(|&n| n == 90).unwrap();
+            assert_eq!(cpus[busy], 2);
+            if cpus.len() == 3 {
+                assert!(parse_proc_interrupts(&intr, &[0, 1, 2], &[]).is_empty());
+                println!(
+                    "Q11 sparse header column {busy}: CPU{busy} -> CPU{}",
+                    cpus[busy]
+                );
+            }
+        }
     }
 
     #[test]
@@ -628,7 +658,7 @@ cpu1 60 0 60 480 0 0 0 0 0 0
   43:      9000       1000   PCI-MSI 43 Edge     virtio2-req.0
 ";
         let nics = vec![("eth0", NicKind::Ethernet), ("phy0-ap0", NicKind::Wifi)];
-        let parsed = parse_proc_interrupts(sample, 2, &nics);
+        let parsed = parse_proc_interrupts(sample, &[0, 1], &nics);
         assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[0].irq, 35);
         assert!(parsed[0].is_nss_queue);
