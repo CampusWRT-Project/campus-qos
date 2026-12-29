@@ -13,6 +13,7 @@ use crate::mwan_sync::MwanSyncConfig;
 
 #[derive(Clone, Debug)]
 pub struct LoadedPolicy {
+    pub request_id: String,
     pub global: GlobalConfig,
     pub autorate: AutoRateConfig,
     pub mwan_sync: MwanSyncConfig,
@@ -25,6 +26,7 @@ pub struct LoadedPolicy {
 impl Default for LoadedPolicy {
     fn default() -> Self {
         Self {
+            request_id: String::new(),
             global: GlobalConfig::default(),
             autorate: AutoRateConfig::default(),
             mwan_sync: MwanSyncConfig::default(),
@@ -102,6 +104,7 @@ pub fn parse_policy_str(raw: &str) -> Result<LoadedPolicy, String> {
             let key = k.trim();
             let val = v.trim();
             match key {
+                "request_id" => out.request_id = val.to_owned(),
                 "enabled" => out.global.enabled = if val == "0" { 0 } else { 1 },
                 "lan_ip" => {
                     if let Ok(ip) = val.parse::<Ipv4Addr>() {
@@ -192,13 +195,7 @@ pub fn parse_policy_str(raw: &str) -> Result<LoadedPolicy, String> {
                         .clamp(5.0, 200.0);
                 }
                 "reflectors" => {
-                    let ips: Vec<Ipv4Addr> = val
-                        .split(|c: char| c == ',' || c.is_whitespace())
-                        .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
-                        .collect();
-                    if !ips.is_empty() {
-                        out.autorate.reflectors = ips;
-                    }
+                    out.autorate.reflectors = AutoRateConfig::parse_reflectors(val)?;
                 }
                 _ => {}
             }
@@ -223,6 +220,29 @@ pub fn load_policy_file(path: &Path) -> Result<LoadedPolicy, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_reflectors_must_be_bounded_ipv4_hosts() {
+        assert_eq!(
+            parse_policy_str("").unwrap().autorate,
+            AutoRateConfig::default()
+        );
+        for invalid in [
+            "",
+            "::1",
+            "1.1.1.1,bad",
+            "01.2.3.4",
+            "1.1.1.1,",
+            "1.1.1.1,,2.2.2.2",
+        ] {
+            assert!(parse_policy_str(&format!("reflectors={invalid}")).is_err());
+        }
+        let policy = parse_policy_str("reflectors=127.0.0.1, 127.0.0.1").unwrap();
+        assert_eq!(policy.autorate.reflectors, [Ipv4Addr::LOCALHOST]);
+        let ips = (1..=17).map(|n| format!("192.0.2.{n}")).collect::<Vec<_>>();
+        assert!(parse_policy_str(&format!("reflectors={}", ips.join(","))).is_err());
+        assert!(parse_policy_str(&format!("reflectors={}", ips[..16].join(","))).is_ok());
+    }
 
     #[test]
     fn dual_protocol_rule_must_fit_the_map_and_json_requires_finite_thresholds() {

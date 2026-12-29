@@ -18,7 +18,7 @@ use crate::ebpf_loader::QosEbpfEngine;
 use crate::mwan_snapshot::MwanSnapshot;
 use crate::mwan_sync::{compute_mwan_sync, RateSource};
 use crate::nss_qdisc::{NssQdiscManager, SyncReason};
-use crate::policy::{load_policy_file, LoadedPolicy};
+use crate::policy::load_policy_file;
 use crate::stats_export::{write_atomic, RateTracker, Telemetry};
 use crate::sys_tuner::AdaptiveTuner;
 
@@ -136,8 +136,8 @@ fn main() {
     let started = Instant::now();
 
     let mut cur_policy = load_policy_file(&cli.policy_path).unwrap_or_else(|e| {
-        eprintln!("[qos-core] warning: {e}; starting with default monitoring policy");
-        LoadedPolicy::default()
+        eprintln!("[qos-core] startup policy rejected: {e}");
+        std::process::exit(1)
     });
     let mut base_dl_bps = cur_policy.global.dl_rate_bps;
     let mut base_ul_bps = cur_policy.global.ul_rate_bps;
@@ -162,12 +162,13 @@ fn main() {
         active_flow_cap = (snap.flow_dl_bps, snap.flow_ul_bps);
     }
 
-    let mut engine = match QosEbpfEngine::load_and_attach(&cli.ebpf_obj, &cli.iface, &cur_policy) {
-        Ok(mut eng) => {
-            if let Err(e) = eng.update_flow_cap(active_flow_cap.0, active_flow_cap.1) {
-                eprintln!("[qos-core] initial FLOW_CAP failed: {e}");
-                active_flow_cap = (0, 0);
-            }
+    let mut engine = match QosEbpfEngine::load_and_attach(
+        &cli.ebpf_obj,
+        &cli.iface,
+        &cur_policy,
+        active_flow_cap,
+    ) {
+        Ok(eng) => {
             eprintln!(
                 "[qos-core] attached Aya eBPF TC (ingress+egress) on {} (dl={} B/s, ul={} B/s, flow_cap={}/{}, mwan_sync={}, game_prio={}, ecn={}, autorate={}, clients={}, custom_ports={})",
                 eng.iface(),
@@ -210,17 +211,31 @@ fn main() {
     let mut next_export = Duration::ZERO;
     let mut next_control = Duration::ZERO;
     let mut initial = true;
+    let mut policy_generation = 1_u64;
+    let mut link_error = None;
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let now = started.elapsed();
         let control_due = due(now, &mut next_control, Duration::from_secs(1));
-        let export_due = exporter.is_some() && due(now, &mut next_export, interval);
+        let requested = RELOAD.swap(false, Ordering::SeqCst);
+        let export_due = exporter.is_some() && (due(now, &mut next_export, interval) || requested);
+        if control_due || requested {
+            link_error = engine.reconcile_links().err();
+            if let Some(err) = &link_error {
+                eprintln!("[qos-core] LAN attachment degraded: {err}");
+            }
+            if engine.needs_full_resync {
+                if let Err(e) = engine.apply_policy(&cur_policy, active_flow_cap) {
+                    eprintln!("[qos-core] policy map recovery failed: {e}");
+                }
+            }
+        }
         let mut reason = if initial {
             SyncReason::PolicyChanged
         } else {
             SyncReason::Periodic
         };
-        let reload = if RELOAD.swap(false, Ordering::SeqCst) {
+        let reload = if requested && link_error.is_none() && !engine.needs_full_resync {
             match load_policy_file(&cli.policy_path) {
                 Ok(policy) => Some(policy),
                 Err(e) => {
@@ -259,11 +274,9 @@ fn main() {
                 new_pol.global.ul_rate_bps = snap.scaled_ul_bps;
                 (snap.flow_dl_bps, snap.flow_ul_bps)
             };
-            match engine
-                .apply_policy(&new_pol)
-                .and_then(|()| engine.update_flow_cap(new_flow_cap.0, new_flow_cap.1))
-            {
+            match engine.apply_policy(&new_pol, new_flow_cap) {
                 Ok(()) => {
+                    policy_generation = policy_generation.saturating_add(1);
                     autorate = next_controller;
                     if cur_policy.autorate != new_pol.autorate {
                         prober.reconfigure(&new_pol.autorate);
@@ -288,16 +301,11 @@ fn main() {
                     reason = SyncReason::PolicyChanged;
                 }
                 Err(e) => {
-                    // Discard the rejected policy's MWAN snapshot on this tick.
-                    next_control = now;
+                    publication = MwanSnapshot::read(&cur_policy.mwan_sync.stats_path);
                     eprintln!("[qos-core] hot-reload BPF apply failed: {e}");
-                    if let Err(e) = engine
-                        .apply_policy(&cur_policy)
-                        .and_then(|()| engine.update_flow_cap(active_flow_cap.0, active_flow_cap.1))
-                    {
+                    if let Err(e) = engine.apply_policy(&cur_policy, active_flow_cap) {
                         eprintln!("[qos-core] BPF rollback failed: {e}");
                     }
-                    continue;
                 }
             }
         }
@@ -314,7 +322,7 @@ fn main() {
                     RateSource::Policy
                 },
             );
-            if control_due && !cur_policy.autorate.enabled {
+            if control_due && !cur_policy.autorate.enabled && !engine.needs_full_resync {
                 let mut changed = false;
                 if cur_policy.global.dl_rate_bps != mwan_snap.scaled_dl_bps
                     || cur_policy.global.ul_rate_bps != mwan_snap.scaled_ul_bps
@@ -366,7 +374,7 @@ fn main() {
                 if control_due {
                     let rates =
                         control.sample(&cur_policy.global, gs, elapsed.as_secs_f64(), totals);
-                    if rates.valid {
+                    if rates.valid && !engine.needs_full_resync && link_error.is_none() {
                         prober.set_load(autorate.load(rates.dl_bps, rates.ul_bps));
                         if let Some((dl, ul)) = autorate.step(rates.dl_bps, rates.ul_bps, &lat) {
                             let mut next = cur_policy.global;
@@ -392,7 +400,7 @@ fn main() {
                         }
                     } else {
                         prober.set_load(autorate::Load::Unknown);
-                        autorate.missing_load();
+                        autorate.missing_load(lat.sequence);
                     }
                     if let Some(t) = &mut tuner {
                         t.tick(rates.pps(), rates.activity);
@@ -402,7 +410,7 @@ fn main() {
                 eprintln!("[qos-core] GLOBAL_STATS unavailable: {e}");
                 if control_due {
                     prober.set_load(autorate::Load::Unknown);
-                    autorate.missing_load();
+                    autorate.missing_load(lat.sequence);
                 }
             }
 
@@ -421,6 +429,16 @@ fn main() {
                     };
                     let json = tracker.render_json(Telemetry {
                         iface: engine.iface(),
+                        ifindex: engine.ifindex(),
+                        policy_generation,
+                        request_id: &cur_policy.request_id,
+                        degraded_reason: link_error.as_deref().unwrap_or(
+                            if engine.needs_full_resync {
+                                "policy map resync pending"
+                            } else {
+                                ""
+                            },
+                        ),
                         uptime_s: elapsed.as_secs(),
                         now_mono_s: elapsed.as_secs_f64(),
                         interval_ms: cli.stats_interval_ms,
@@ -490,7 +508,7 @@ mod tests {
                 ..Default::default()
             });
             let mut lat = autorate::LatencySnapshot {
-                last_ok: true,
+                success_mask: 1,
                 sequence: 1,
                 delta_ms: 40.0,
                 samples: 5,

@@ -141,6 +141,43 @@ _write_client_rule() {
 	printf 'client %s %s %s %s\n' "$ip" "$dl" "$ul" "$prio" >> "$QOS_POLICY_TMP" || QOS_WRITE_FAILED=1
 }
 
+_validate_reflectors() {
+	local raw="$1" ip seen="" count=0 group
+	case "$raw" in
+		""|*[!0-9.,[:space:]]*) return 1 ;;
+	esac
+	# Preserve empty comma groups as errors. UCI lists can use spaces.
+	while :; do
+		group="${raw%%,*}"
+		case "$group" in
+			*[0-9]*) ;;
+			*) return 1 ;;
+		esac
+		for ip in $group; do
+			_is_valid_ipv4 "$ip" || return 1
+			case " $seen " in
+				*" $ip "*) continue ;;
+			esac
+			seen="$seen $ip"
+			count=$((count + 1))
+			[ "$count" -le 16 ] || return 1
+		done
+		[ "$group" != "$raw" ] || break
+		raw="${raw#*,}"
+	done
+	printf '%s' "${seen# }"
+}
+
+_load_reflectors() {
+	config_get reflectors main reflectors
+	if [ -n "$reflectors" ] || [ "${CONFIG_main_reflectors+x}" = x ]; then
+		reflectors="$(_validate_reflectors "$reflectors")" || {
+			logger -t campusqos 'invalid IPv4 reflector list'
+			return 1
+		}
+	fi
+}
+
 qos_generate_policy() {
 	local iface="$1"
 	local QOS_POLICY_TMP QOS_WRITE_FAILED=0 QOS_HAS_CLIENT_SHAPING=0
@@ -165,7 +202,7 @@ qos_generate_policy() {
 	config_get ul_min main ul_min_mbps "10"
 	config_get ul_max main ul_max_mbps "100"
 	config_get rtt_thresh main rtt_thresh_ms "15"
-	config_get reflectors main reflectors "223.5.5.5,119.29.29.29,223.6.6.6"
+	_load_reflectors || return 1
 
 	network_flush_cache
 	network_get_ipaddr lan_ip lan
@@ -182,6 +219,7 @@ qos_generate_policy() {
 	_prepare_qos_dir || return 1
 	QOS_POLICY_TMP="$(mktemp "$QOS_DIR/policy.XXXXXX")" || return 1
 	printf '%s\n' \
+		"request_id=${QOS_POLICY_TMP##*.}" \
 		"enabled=$(_sanitize_uint "$enabled")" \
 		"lan_ip=$(_sanitize_line "$lan_ip")" \
 		"lan_mask=$(_sanitize_line "$lan_mask")" \
@@ -200,8 +238,10 @@ qos_generate_policy() {
 		"dl_max_mbps=$(_sanitize_line "$dl_max")" \
 		"ul_min_mbps=$(_sanitize_line "$ul_min")" \
 		"ul_max_mbps=$(_sanitize_line "$ul_max")" \
-		"rtt_thresh_ms=$(_sanitize_line "$rtt_thresh")" \
-		"reflectors=$(_sanitize_line "$reflectors")" > "$QOS_POLICY_TMP" || QOS_WRITE_FAILED=1
+		"rtt_thresh_ms=$(_sanitize_line "$rtt_thresh")" > "$QOS_POLICY_TMP" || QOS_WRITE_FAILED=1
+	if [ -n "$reflectors" ]; then
+		printf 'reflectors=%s\n' "$reflectors" >> "$QOS_POLICY_TMP" || QOS_WRITE_FAILED=1
+	fi
 	config_foreach _write_client_rule client
 	if [ "$QOS_WRITE_FAILED" != 0 ] || ! mv -f "$QOS_POLICY_TMP" "$QOS_POLICY"; then
 		rm -f "$QOS_POLICY_TMP"
@@ -221,14 +261,16 @@ qos_generate_policy() {
 
 start_service() {
 	config_load campusqos || return 1
-	local enabled iface
+	local enabled iface ifindex
 	config_get_bool enabled main enabled 1
 	[ "$enabled" = "1" ] || return 0
 	[ -x "$QOS_BIN" ] && [ -s "$QOS_EBPF" ] || return 1
 
 	config_get iface main iface "br-lan"
 	iface="$(_sanitize_iface "$iface")" || return 1
+	ifindex="$(cat "/sys/class/net/$iface/ifindex")" || return 1
 	qos_generate_policy "$iface" || return 1
+	printf '%s\n' "$ifindex" > "$QOS_DIR/active_ifindex" || return 1
 	printf '%s\n' "$iface" > "${QOS_DIR}/active_iface" || return 1
 
 	procd_open_instance "qos"
@@ -282,34 +324,58 @@ service_stopped() {
 			esac
 		fi
 	fi
-	rm -f "$QOS_DIR/active_iface" "$QOS_STATS"
+	rm -f "$QOS_DIR/active_iface" "$QOS_DIR/active_ifindex" "$QOS_STATS"
+}
+
+# A sent signal alone proves nothing. Match this exact policy file to an
+# atomic, healthy publication, including across a procd process restart.
+_wait_for_policy() {
+	local expected="$1" n=0 status
+	[ -n "$expected" ] || return 1
+	while [ "$n" -lt 5 ]; do
+		status="$(jsonfilter -i "$QOS_STATS" -e '@.accepted_request' -e '@.degraded' 2>/dev/null)"
+		[ "$status" = "$expected
+false" ] && return 0
+		sleep 1
+		n=$((n + 1))
+	done
+	logger -t campusqos "policy $expected was not acknowledged"
+	return 1
 }
 
 reload_service() {
 	config_load campusqos || return 1
-	local enabled iface prev_iface
+	local enabled iface prev_iface ifindex prev_index expected reflectors
 	config_get_bool enabled main enabled 1
 	if [ "$enabled" != "1" ]; then
-		stop && return 0
+		stop || return 1
+		! procd_running campusqos qos && return 0
 		return 1
 	fi
 	config_get iface main iface "br-lan"
 	iface="$(_sanitize_iface "$iface")" || return 1
 	_prepare_qos_dir || return 1
 	prev_iface="$(cat "${QOS_DIR}/active_iface" 2>/dev/null || true)"
-	if [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
-		restart && return 0
-		return 1
-	fi
+	prev_index="$(cat "$QOS_DIR/active_ifindex" 2>/dev/null)"
+	ifindex="$(cat "/sys/class/net/$iface/ifindex")" || return 1
 	if procd_running campusqos qos; then
-		qos_generate_policy "$iface" || return 1
-		# Signal only the procd instance belonging to this service.
-		procd_send_signal campusqos qos HUP || restart
+		if [ "$prev_iface" = "$iface" ] && [ "$prev_index" = "$ifindex" ]; then
+			qos_generate_policy "$iface" || return 1
+			expected="$(sed -n 's/^request_id=//p' "$QOS_POLICY")"
+			if procd_send_signal campusqos qos HUP; then
+				_wait_for_policy "$expected"
+				return $?
+			fi
+		fi
+		# A bad list must not tear down the last accepted policy.
+		_load_reflectors || return 1
+		restart || return 1
 	else
-		start
+		start || return 1
 	fi
+	_wait_for_policy "$(sed -n 's/^request_id=//p' "$QOS_POLICY")"
 }
 
 service_triggers() {
-	procd_add_reload_trigger "campusqos"
+	procd_add_reload_trigger "campusqos" "network"
 }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use aya::maps::{Array, HashMap as BpfHashMap, PerCpuArray};
+use aya::maps::{Array, HashMap as BpfHashMap, MapError, PerCpuArray};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{Ebpf, EbpfLoader};
 use qos_common::{ClientPolicy, ClientState, GlobalClock, GlobalConfig, GlobalState};
@@ -13,6 +13,78 @@ pub struct QosEbpfEngine {
     bpf: Ebpf,
     iface: String,
     applied: AppliedPolicy,
+    links: LanLinks,
+    pub needs_full_resync: bool,
+}
+
+#[derive(Default)]
+struct PolicyMaps {
+    clients: HashMap<u32, ClientPolicy>,
+    ports: HashMap<u32, u8>,
+}
+
+struct LanLinks {
+    ifindex: u32,
+    // Owning both handles makes a partial attach failure and replacement
+    // drop precisely our links. Never remove a shared clsact qdisc.
+    _hooks: [tc::SchedClassifierLink; 2],
+}
+
+fn lan_index(iface: &str) -> Result<u32, String> {
+    let raw = fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
+        .map_err(|e| format!("read {iface} ifindex: {e}"))?;
+    raw.trim()
+        .parse()
+        .map_err(|e| format!("invalid {iface} ifindex: {e}"))
+}
+
+enum Attachment {
+    Initial,
+    Replacement,
+}
+
+impl LanLinks {
+    fn attach(bpf: &mut Ebpf, iface: &str, ifindex: u32, mode: Attachment) -> Result<Self, String> {
+        if let Err(e) = tc::qdisc_add_clsact(iface) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                eprintln!("[qos-core] clsact setup on {iface}: {e}, trying TC attachment");
+            }
+        }
+        let mut attach = |name: &str, direction| {
+            let prog: &mut SchedClassifier = bpf
+                .program_mut(name)
+                .ok_or_else(|| format!("missing program {name}"))?
+                .try_into()
+                .map_err(|e| format!("cast {name}: {e}"))?;
+            if matches!(mode, Attachment::Initial) {
+                prog.load().map_err(|e| format!("load {name}: {e}"))?;
+            }
+            let id = prog
+                .attach(iface, direction)
+                .map_err(|e| format!("attach {name} on {iface}: {e}"))?;
+            prog.take_link(id)
+                .map_err(|e| format!("take {name} link: {e}"))
+        };
+        let hooks = [
+            attach("qos_lan_egress", TcAttachType::Egress)?,
+            attach("qos_lan_ingress", TcAttachType::Ingress)?,
+        ];
+        if lan_index(iface)? != ifindex {
+            return Err(format!("{iface} changed while attaching"));
+        }
+        Ok(Self {
+            ifindex,
+            _hooks: hooks,
+        })
+    }
+}
+
+fn removed(result: Result<(), MapError>) -> Result<(), MapError> {
+    match result {
+        Err(MapError::KeyNotFound) => Ok(()),
+        Err(MapError::SyscallError(e)) if e.io_error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        other => other,
+    }
 }
 
 // Each entry represents the last successful syscall, even after a partial apply.
@@ -111,6 +183,7 @@ impl QosEbpfEngine {
         obj_path: &Path,
         iface: &str,
         policy: &LoadedPolicy,
+        flow: (u64, u64),
     ) -> Result<Self, String> {
         // Aya selects TCX on recent kernels and netlink clsact on older kernels.
         let bytes = fs::read(obj_path)
@@ -123,50 +196,122 @@ impl QosEbpfEngine {
         drop(loader);
         drop(bytes);
 
-        // Ensure clsact qdisc exists on br-lan (idempotent; coexists cleanly with uarf-ebpf).
-        if let Err(e) = tc::qdisc_add_clsact(iface) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                eprintln!("[qos-core] clsact setup on {iface}: {e}, trying TC attachment");
-            }
-        }
-
-        // Attach egress (router -> LAN download shaping + stats)
-        {
-            let prog: &mut SchedClassifier = bpf
-                .program_mut("qos_lan_egress")
-                .ok_or_else(|| "program qos_lan_egress not found".to_string())?
-                .try_into()
-                .map_err(|e| format!("cast qos_lan_egress failed: {e}"))?;
-            prog.load()
-                .map_err(|e| format!("verifier rejected qos_lan_egress: {e}"))?;
-            prog.attach(iface, TcAttachType::Egress)
-                .map_err(|e| format!("attach TC egress on {iface} failed: {e}"))?;
-        }
-
-        // Attach ingress (LAN -> router upload shaping + gaming fast-lane + stats)
-        {
-            let prog: &mut SchedClassifier = bpf
-                .program_mut("qos_lan_ingress")
-                .ok_or_else(|| "program qos_lan_ingress not found".to_string())?
-                .try_into()
-                .map_err(|e| format!("cast qos_lan_ingress failed: {e}"))?;
-            prog.load()
-                .map_err(|e| format!("verifier rejected qos_lan_ingress: {e}"))?;
-            prog.attach(iface, TcAttachType::Ingress)
-                .map_err(|e| format!("attach TC ingress on {iface} failed: {e}"))?;
-        }
-
+        let links = LanLinks::attach(&mut bpf, iface, lan_index(iface)?, Attachment::Initial)?;
         let mut engine = Self {
             bpf,
             iface: iface.to_string(),
             applied: AppliedPolicy::default(),
+            links,
+            needs_full_resync: false,
         };
-        engine.apply_policy(policy)?;
+        engine.apply_policy(policy, flow)?;
         Ok(engine)
     }
 
-    /// Track each successful key change so a failed reload can be rolled back.
-    pub fn apply_policy(&mut self, policy: &LoadedPolicy) -> Result<(), String> {
+    pub fn ifindex(&self) -> u32 {
+        self.links.ifindex
+    }
+
+    pub fn reconcile_links(&mut self) -> Result<(), String> {
+        let index = lan_index(&self.iface)?;
+        if index != self.links.ifindex {
+            self.links =
+                LanLinks::attach(&mut self.bpf, &self.iface, index, Attachment::Replacement)?;
+            eprintln!(
+                "[qos-core] reattached both TC hooks on {} ifindex={index}",
+                self.iface
+            );
+        }
+        Ok(())
+    }
+
+    /// On uncertainty, discover even keys introduced by a rejected policy,
+    /// force all desired writes, and verify the resulting maps before trusting
+    /// the diff cache again. Steady-state control does no policy walks.
+    pub fn apply_policy(&mut self, policy: &LoadedPolicy, flow: (u64, u64)) -> Result<(), String> {
+        let recovering = self.needs_full_resync;
+        self.needs_full_resync = true;
+        if recovering {
+            let mut actual = self.read_policy_maps()?;
+            actual
+                .clients
+                .retain(|ip, _| !policy.clients.contains_key(ip));
+            self.applied = AppliedPolicy {
+                clients: actual.clients,
+                ports: actual
+                    .ports
+                    .into_keys()
+                    .filter(|key| !policy.custom_ports.contains(key))
+                    .collect(),
+                ..AppliedPolicy::default()
+            };
+        }
+        self.write_policy(policy)?;
+        self.update_flow_cap(flow.0, flow.1)?;
+        if recovering {
+            self.verify_policy()?;
+        }
+        self.needs_full_resync = false;
+        Ok(())
+    }
+
+    fn read_policy_maps(&self) -> Result<PolicyMaps, String> {
+        let clients = BpfHashMap::<_, u32, ClientPolicy>::try_from(
+            self.bpf
+                .map("CLIENT_POLICY")
+                .ok_or("missing CLIENT_POLICY")?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut current = PolicyMaps::default();
+        for entry in clients.iter() {
+            let (ip, value) = entry.map_err(|e| e.to_string())?;
+            current.clients.insert(ip, value);
+        }
+        if let Some(raw) = self.bpf.map("CUSTOM_PORTS") {
+            let ports = BpfHashMap::<_, u32, u8>::try_from(raw).map_err(|e| e.to_string())?;
+            for entry in ports.iter() {
+                let (key, value) = entry.map_err(|e| e.to_string())?;
+                current.ports.insert(key, value);
+            }
+        }
+        Ok(current)
+    }
+
+    fn verify_policy(&self) -> Result<(), String> {
+        let actual = self.read_policy_maps()?;
+        if actual.clients != self.applied.clients
+            || actual.ports.len() != self.applied.ports.len()
+            || self
+                .applied
+                .ports
+                .iter()
+                .any(|k| actual.ports.get(k) != Some(&1))
+        {
+            return Err("policy hash map readback mismatch".into());
+        }
+        let global = Array::<_, GlobalConfig>::try_from(
+            self.bpf.map("GLOBAL_CFG").ok_or("missing GLOBAL_CFG")?,
+        )
+        .map_err(|e| e.to_string())?;
+        if global.get(&0, 0).ok() != self.applied.global {
+            return Err("GLOBAL_CFG readback mismatch".into());
+        }
+        if let Some(raw) = self.bpf.map("OPT_FLAGS") {
+            let flags = Array::<_, u32>::try_from(raw).map_err(|e| e.to_string())?;
+            if flags.get(&0, 0).ok() != self.applied.flags {
+                return Err("OPT_FLAGS readback mismatch".into());
+            }
+        }
+        if let Some(raw) = self.bpf.map("FLOW_CAP") {
+            let flow = Array::<_, u64>::try_from(raw).map_err(|e| e.to_string())?;
+            if [flow.get(&0, 0).ok(), flow.get(&1, 0).ok()] != self.applied.flow {
+                return Err("FLOW_CAP readback mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_policy(&mut self, policy: &LoadedPolicy) -> Result<(), String> {
         {
             let mut cmap: BpfHashMap<_, u32, ClientPolicy> = self
                 .bpf
@@ -178,7 +323,7 @@ impl QosEbpfEngine {
             self.applied.clients(&policy.clients, |ip, pol| {
                 match pol {
                     Some(value) => cmap.insert(ip, value, 0),
-                    None => cmap.remove(&ip),
+                    None => removed(cmap.remove(&ip)),
                 }
                 .map_err(|e| format!("CLIENT_POLICY update failed: {e}"))
             })?;
@@ -190,7 +335,7 @@ impl QosEbpfEngine {
             self.applied.ports(&policy.custom_ports, |key, value| {
                 match value {
                     Some(v) => ports.insert(key, v, 0),
-                    None => ports.remove(&key),
+                    None => removed(ports.remove(&key)),
                 }
                 .map_err(|e| format!("CUSTOM_PORTS update failed: {e}"))
             })?;
@@ -210,6 +355,12 @@ impl QosEbpfEngine {
     }
 
     pub fn update_global_cfg(&mut self, cfg: GlobalConfig) -> Result<(), String> {
+        let result = self.write_global_cfg(cfg);
+        self.needs_full_resync |= result.is_err();
+        result
+    }
+
+    fn write_global_cfg(&mut self, cfg: GlobalConfig) -> Result<(), String> {
         let mut gmap: Array<_, GlobalConfig> = self
             .bpf
             .map_mut("GLOBAL_CFG")
@@ -225,6 +376,12 @@ impl QosEbpfEngine {
     /// Updates optional `FLOW_CAP` BPF map (`[0]=dl_bps, [1]=ul_bps`) for multi-WAN per-flow protection.
     /// Gracefully no-ops if an older eBPF ELF without `FLOW_CAP` is loaded.
     pub fn update_flow_cap(&mut self, flow_dl_bps: u64, flow_ul_bps: u64) -> Result<(), String> {
+        let result = self.write_flow_cap(flow_dl_bps, flow_ul_bps);
+        self.needs_full_resync |= result.is_err();
+        result
+    }
+
+    fn write_flow_cap(&mut self, flow_dl_bps: u64, flow_ul_bps: u64) -> Result<(), String> {
         if let Some(raw) = self.bpf.map_mut("FLOW_CAP") {
             let mut fmap: Array<_, u64> = raw
                 .try_into()

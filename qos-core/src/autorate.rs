@@ -19,6 +19,25 @@ pub struct AutoRateConfig {
 }
 
 impl AutoRateConfig {
+    pub fn parse_reflectors(value: &str) -> Result<Vec<Ipv4Addr>, String> {
+        let mut ips = Vec::new();
+        for group in value.split(',') {
+            if group.trim().is_empty() {
+                return Err("empty reflector entry".into());
+            }
+            for host in group.split_whitespace() {
+                let ip = host.parse().map_err(|_| "reflectors must be IPv4 hosts")?;
+                if !ips.contains(&ip) {
+                    if ips.len() == 16 {
+                        return Err("more than 16 distinct reflectors".into());
+                    }
+                    ips.push(ip);
+                }
+            }
+        }
+        Ok(ips)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.enabled
             && (self.dl_min_bps == 0
@@ -53,7 +72,8 @@ impl Default for AutoRateConfig {
 #[derive(Clone, Debug)]
 pub struct LatencySnapshot {
     pub sequence: u64,
-    pub last_ok: bool,
+    // Bit 0 is the newest round. Exporting never consumes control evidence.
+    pub success_mask: u32,
     pub covered: usize,
     pub failures: Vec<(Ipv4Addr, u64)>,
     pub cur_ms: f64,
@@ -70,7 +90,7 @@ impl Default for LatencySnapshot {
     fn default() -> Self {
         Self {
             sequence: 0,
-            last_ok: false,
+            success_mask: 0,
             covered: 0,
             failures: Vec::new(),
             cur_ms: 0.0,
@@ -110,18 +130,21 @@ pub enum Load {
     Busy,
 }
 
+const RTT_AGE: Duration = Duration::from_secs(10);
+const BASELINE_AGE: Duration = Duration::from_secs(60);
+const WINDOW: u64 = 20;
+
 #[derive(Default)]
 struct ProbeState {
     idle_since: Option<u64>,
     sequence: u64,
     failures: HashMap<Ipv4Addr, u64>,
-    last_success: HashMap<Ipv4Addr, u64>,
-    recent_rtts: VecDeque<(f64, f64, Ipv4Addr)>,
+    last_success: HashMap<Ipv4Addr, (u64, Instant)>,
+    recent_rtts: VecDeque<(f64, f64, Ipv4Addr, Instant)>,
     recent_ok: VecDeque<bool>,
     baseline_and_previous: HashMap<Ipv4Addr, (f64, f64)>,
     jitter_ms: f64,
     last_reflector: String,
-    samples: u64,
 }
 
 impl ProbeState {
@@ -133,19 +156,29 @@ impl ProbeState {
         }
     }
     fn record_sample(&mut self, rtt_ms: Option<f64>, reflector: Ipv4Addr) {
+        self.record_at(rtt_ms, reflector, Instant::now());
+    }
+
+    fn record_at(&mut self, rtt_ms: Option<f64>, reflector: Ipv4Addr, now: Instant) {
         self.sequence = self.sequence.wrapping_add(1);
+        self.recent_rtts
+            .retain(|entry| now.duration_since(entry.3) <= RTT_AGE);
+        self.baseline_and_previous.retain(|ip, _| {
+            self.last_success
+                .get(ip)
+                .is_some_and(|(_, at)| now.duration_since(*at) <= BASELINE_AGE)
+        });
         self.last_reflector = reflector.to_string();
         if rtt_ms.is_some() {
-            self.last_success.insert(reflector, self.sequence);
+            self.last_success.insert(reflector, (self.sequence, now));
         } else {
             *self.failures.entry(reflector).or_default() += 1;
         }
-        if self.recent_ok.len() >= 20 {
+        if self.recent_ok.len() >= WINDOW as usize {
             self.recent_ok.pop_front();
         }
         if let Some(rtt) = rtt_ms {
             self.recent_ok.push_back(true);
-            self.samples = self.samples.saturating_add(1);
             if self.recent_rtts.len() >= 5 {
                 self.recent_rtts.pop_front();
             }
@@ -168,13 +201,12 @@ impl ProbeState {
                 0.0
             };
             *base += (rtt - *base) * weight;
-            self.recent_rtts.push_back((rtt, *base, reflector));
+            self.recent_rtts.push_back((rtt, *base, reflector, now));
             self.jitter_ms = self.jitter_ms * 0.875 + (rtt - *prev).abs() * 0.125;
             *prev = rtt;
         } else {
             self.recent_ok.push_back(false);
             if !self.recent_ok.contains(&true) {
-                self.samples = 0;
                 self.recent_rtts.clear();
                 self.baseline_and_previous.clear();
                 self.jitter_ms = 0.0;
@@ -183,6 +215,10 @@ impl ProbeState {
     }
 
     fn snapshot(&self) -> LatencySnapshot {
+        self.snapshot_at(Instant::now())
+    }
+
+    fn snapshot_at(&self, now: Instant) -> LatencySnapshot {
         let total_ok = self.recent_ok.len();
         let failed = self.recent_ok.iter().filter(|&&ok| !ok).count();
         let loss_pct = if total_ok > 0 {
@@ -190,32 +226,39 @@ impl ProbeState {
         } else {
             0.0
         };
-        let all_recent_failed = total_ok > 0 && failed == total_ok;
+        let mut sorted: Vec<_> = self
+            .recent_rtts
+            .iter()
+            .copied()
+            .filter(|entry| now.duration_since(entry.3) <= RTT_AGE)
+            .collect();
+        let samples = sorted.len() as u64;
         // Compare each probe with its own baseline before taking the median.
         // Mixing absolute RTTs would penalize a healthy low-latency reflector.
-        let (cur_ms, base_ms, reflector) = if self.recent_rtts.is_empty() {
+        let (cur_ms, base_ms, reflector) = if sorted.is_empty() {
             (0.0, 0.0, self.last_reflector.clone())
         } else {
-            let mut sorted: Vec<_> = self.recent_rtts.iter().copied().collect();
             sorted.sort_by(|a, b| (a.0 - a.1).total_cmp(&(b.0 - b.1)));
-            let (rtt, base, ip) = sorted[sorted.len() / 2];
+            let (rtt, base, ip, _) = sorted[sorted.len() / 2];
             (rtt, base, ip.to_string())
         };
         let delta_ms = (cur_ms - base_ms).max(0.0);
-        let grade = if all_recent_failed {
-            "N/A"
-        } else {
-            bufferbloat_grade(delta_ms, self.samples)
-        };
+        let grade = bufferbloat_grade(delta_ms, samples);
         let mut failures: Vec<_> = self.failures.iter().map(|(&ip, &n)| (ip, n)).collect();
         failures.sort_unstable();
         LatencySnapshot {
             sequence: self.sequence,
-            last_ok: self.recent_ok.back() == Some(&true),
+            success_mask: self
+                .recent_ok
+                .iter()
+                .fold(0, |bits, &ok| (bits << 1) | u32::from(ok)),
             covered: self
                 .last_success
                 .values()
-                .filter(|&&seq| self.sequence.saturating_sub(seq) < 20)
+                .filter(|&&(seq, at)| {
+                    self.sequence.saturating_sub(seq) < WINDOW
+                        && now.duration_since(at) <= BASELINE_AGE
+                })
                 .count(),
             failures,
             cur_ms,
@@ -225,7 +268,7 @@ impl ProbeState {
             loss_pct,
             grade,
             reflector,
-            samples: self.samples,
+            samples,
         }
     }
 }
@@ -480,7 +523,9 @@ impl AutoRateController {
     }
 
     pub fn load(&self, dl: u64, ul: u64) -> Load {
-        if dl >= self.cur_dl_bps / 4 || ul >= self.cur_ul_bps / 4 {
+        // A collapsed path can be saturated far below the configured ceiling.
+        // Learn a higher idle baseline only below 1 Mbps in both directions.
+        if dl >= (self.cur_dl_bps / 4).min(125_000) || ul >= (self.cur_ul_bps / 4).min(125_000) {
             Load::Busy
         } else {
             Load::Idle
@@ -494,7 +539,9 @@ impl AutoRateController {
         self.state = "write_failed";
     }
 
-    pub fn missing_load(&mut self) {
+    pub fn missing_load(&mut self, sequence: u64) {
+        // A missing traffic interval cannot donate its replies to a later vote.
+        self.last_sequence = Some(sequence);
         self.congest_streak = [0; 2];
         if self.cfg.enabled {
             self.state = "warming_up";
@@ -506,8 +553,21 @@ impl AutoRateController {
         if self.last_sequence == Some(lat.sequence) {
             return None;
         }
+        let rounds = lat
+            .sequence
+            .saturating_sub(self.last_sequence.unwrap_or(0))
+            .min(WINDOW);
         self.last_sequence = Some(lat.sequence);
-        if !self.cfg.enabled || lat.samples < 3 || !lat.last_ok {
+        let successes = (lat.success_mask & ((1 << rounds) - 1)).count_ones();
+        let failures = rounds - u64::from(successes);
+        // A whole interval without a reply cannot distinguish a dead reflector
+        // from congestion. Hold the cap even when the rolling loss is high.
+        if self.cfg.enabled && failures == rounds {
+            self.congest_streak = [0; 2];
+            self.state = "blackout";
+            return None;
+        }
+        if !self.cfg.enabled || lat.samples < 3 {
             self.congest_streak = [0; 2];
             self.state = if self.cfg.enabled {
                 "warming_up"
@@ -523,10 +583,13 @@ impl AutoRateController {
             self.cur_dl_bps > 0 && dl_bps.saturating_mul(100) >= self.cur_dl_bps.saturating_mul(60);
         let ul_high =
             self.cur_ul_bps > 0 && ul_bps.saturating_mul(100) >= self.cur_ul_bps.saturating_mul(60);
-        let dl_loaded =
-            self.cur_dl_bps > 0 && dl_bps.saturating_mul(100) >= self.cur_dl_bps.saturating_mul(25);
-        let ul_loaded =
-            self.cur_ul_bps > 0 && ul_bps.saturating_mul(100) >= self.cur_ul_bps.saturating_mul(25);
+        // With sustained RTT inflation, 10 Mbps of real demand is evidence
+        // even when an abrupt bottleneck change defeats the relative gate.
+        let loaded = |traffic: u64, cap: u64| {
+            traffic >= cap / 4 || (lat.delta_ms > self.cfg.rtt_thresh_ms && traffic >= 1_250_000)
+        };
+        let dl_loaded = loaded(dl_bps, self.cur_dl_bps);
+        let ul_loaded = loaded(ul_bps, self.cur_ul_bps);
 
         if lat.delta_ms > self.cfg.rtt_thresh_ms || lat.loss_pct >= 15.0 {
             // A latency spike is not proof of demand. Require two loaded
@@ -590,201 +653,4 @@ impl AutoRateController {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aimd_backs_off_on_bufferbloat_and_recovers_when_clean() {
-        let cfg = AutoRateConfig {
-            enabled: true,
-            dl_min_bps: 2_500_000,  // 20 Mbps
-            dl_max_bps: 50_000_000, // 400 Mbps
-            ul_min_bps: 1_250_000,
-            ul_max_bps: 12_500_000,
-            rtt_thresh_ms: 15.0,
-            reflectors: vec![],
-        };
-        let mut ctrl = AutoRateController::new(cfg);
-        let init_dl = ctrl.status().cur_dl_bps;
-
-        let mut bloat = LatencySnapshot {
-            cur_ms: 45.0,
-            base_ms: 12.0,
-            delta_ms: 33.0,
-            jitter_ms: 8.0,
-            loss_pct: 0.0,
-            grade: "C",
-            reflector: "223.5.5.5".to_string(),
-            samples: 10,
-            sequence: 1,
-            last_ok: true,
-            ..Default::default()
-        };
-        // Tick 1: streak=1 (single spike filter)
-        assert!(ctrl.step(init_dl, 0, &bloat).is_none());
-        // Tick 2: streak=2 -> multiplicative decrease!
-        assert!(ctrl.step(init_dl, 0, &bloat).is_none());
-        bloat.sequence += 1;
-        let dec = ctrl.step(init_dl, 0, &bloat).expect("should back off");
-        assert!(dec.0 < init_dl);
-        assert_eq!(ctrl.status().state, "backing_off");
-
-        let clean = LatencySnapshot {
-            cur_ms: 13.0,
-            base_ms: 12.0,
-            delta_ms: 1.0,
-            jitter_ms: 0.5,
-            loss_pct: 0.0,
-            grade: "A+",
-            reflector: "223.5.5.5".to_string(),
-            samples: 12,
-            sequence: 3,
-            last_ok: true,
-            ..Default::default()
-        };
-        // Clean + high load -> additive increase!
-        let inc = ctrl.step(dec.0, 0, &clean).expect("should probe up");
-        assert!(inc.0 > dec.0);
-        assert_eq!(ctrl.status().state, "probing_up");
-    }
-
-    #[test]
-    fn reconfigure_changes_cadence_and_discards_only_obsolete_samples() {
-        let mut cfg = AutoRateConfig::default();
-        let mut session = ProbeSession::new(&cfg);
-        assert_eq!(session.interval, Duration::from_secs(3));
-        session.state.record_sample(Some(15.0), cfg.reflectors[0]);
-        cfg.enabled = true;
-        session.reconfigure(&cfg);
-        assert_eq!(session.interval, Duration::from_millis(500));
-        assert_eq!(session.state.samples, 0);
-        cfg.reflectors = vec![Ipv4Addr::LOCALHOST];
-        session.reconfigure(&cfg);
-        assert_eq!(session.state.samples, 0);
-        assert_eq!(&*session.reflectors, &cfg.reflectors);
-    }
-
-    #[test]
-    fn rotating_reflectors_do_not_manufacture_congestion() {
-        let mut state = ProbeState::default();
-        for (ip, ms) in [(1, 85.0), (2, 80.0), (3, 5.0)] {
-            state.record_sample(Some(ms), Ipv4Addr::new(192, 0, 2, ip));
-        }
-        assert_eq!(state.snapshot().delta_ms, 0.0);
-        assert_eq!(state.snapshot().jitter_ms, 0.0);
-        state.record_sample(Some(93.0), Ipv4Addr::new(192, 0, 2, 1));
-        assert_eq!(state.snapshot().jitter_ms, 1.0);
-    }
-
-    #[test]
-    fn idle_rtt_never_collapses_rates_or_penalizes_the_other_direction() {
-        let mut controller = AutoRateController::new(AutoRateConfig {
-            enabled: true,
-            ..Default::default()
-        });
-        let init = controller.status();
-        let mut lat = LatencySnapshot {
-            samples: 5,
-            last_ok: true,
-            delta_ms: 40.0,
-            ..Default::default()
-        };
-        for seq in 1..=60 {
-            lat.sequence = seq;
-            assert!(controller.step(0, 0, &lat).is_none());
-        }
-        let mbps = controller.status().cur_dl_bps / 125000;
-        assert_eq!(mbps, 260);
-        println!("B10 sixty idle congested samples: 260 -> {mbps} Mbps");
-        for seq in 61..=62 {
-            lat.sequence = seq;
-            controller.step(0, init.cur_ul_bps / 4, &lat);
-        }
-        assert_eq!(controller.status().cur_dl_bps, init.cur_dl_bps);
-        assert_eq!(controller.status().cur_ul_bps, init.cur_ul_bps * 85 / 100);
-    }
-
-    #[test]
-    fn sustained_load_does_not_teach_a_queue_as_baseline() {
-        let mut state = ProbeState::default();
-        state.set_load(Load::Busy);
-        let ips = AutoRateConfig::default().reflectors;
-        for &ip in &ips {
-            state.record_sample(Some(10.0), ip);
-        }
-        let mut before = 10.0;
-        for _ in 0..200 {
-            before += (50.0 - before) * 0.005;
-            for &ip in &ips {
-                state.record_sample(Some(50.0), ip);
-            }
-        }
-        let after = state.snapshot().delta_ms;
-        assert!(50.0 - before < 15.0 && after == 40.0);
-        assert_eq!(state.snapshot().covered, 3);
-        println!(
-            "B11 +40ms after 300s, 3 rotating reflectors: {:.3} -> {after} ms",
-            50.0 - before
-        );
-    }
-
-    #[test]
-    fn bounded_round_reports_individual_failures_even_with_failover() {
-        let ips = AutoRateConfig::default().reflectors;
-        let mut attempts = 0;
-        let (ip, rtt, miss) = probe_round(&ips, 0, |_| {
-            attempts += 1;
-            None
-        });
-        assert_eq!((ip, rtt, miss), (ips[1], None, Some(ips[0])));
-        assert_eq!(attempts, 2);
-        assert_eq!(ATTEMPT_TIMEOUT * attempts, ROUND_BUDGET);
-        let mut ok = 0;
-        probe_round(&ips, 0, |_| {
-            ok += 1;
-            Some(12.0)
-        });
-        assert_eq!(ok, 1);
-        let (_, reply, failed) = probe_round(&ips, 0, |ip| (ip == ips[1]).then_some(12.0));
-        assert_eq!((reply, failed), (Some(12.0), Some(ips[0])));
-        println!(
-            "B12 silent round attempts {} -> {attempts}, timeout budget {} -> {} ms",
-            ips.len(),
-            250 * ips.len(),
-            ROUND_BUDGET.as_millis()
-        );
-    }
-
-    #[test]
-    fn grades_map_cleanly() {
-        assert_eq!(bufferbloat_grade(2.1, 5), "A+");
-        assert_eq!(bufferbloat_grade(10.0, 5), "A");
-        assert_eq!(bufferbloat_grade(22.0, 5), "B");
-        assert_eq!(bufferbloat_grade(45.0, 5), "C");
-        assert_eq!(bufferbloat_grade(90.0, 5), "D");
-    }
-
-    #[test]
-    fn total_recent_loss_reports_na_instead_of_stale_rtt() {
-        let mut st = ProbeState::default();
-        let ip = Ipv4Addr::new(223, 5, 5, 5);
-        st.record_sample(Some(7.17), ip);
-        assert_eq!(st.snapshot().grade, "A+");
-        // 20 consecutive failures roll the single old success out of the loss window
-        for _ in 0..20 {
-            st.record_sample(None, ip);
-        }
-        let snap = st.snapshot();
-        assert_eq!(snap.loss_pct, 100.0);
-        assert_eq!(snap.cur_ms, 0.0);
-        assert_eq!(snap.delta_ms, 0.0);
-        assert_eq!(snap.grade, "N/A");
-        // Recovery immediately restores valid RTT & grade
-        st.record_sample(Some(8.0), ip);
-        let rec = st.snapshot();
-        assert!(rec.loss_pct < 100.0);
-        assert!(rec.cur_ms > 0.0);
-        assert_eq!(rec.cur_ms, 8.0);
-        assert_ne!(rec.grade, "N/A");
-    }
-}
+mod tests;

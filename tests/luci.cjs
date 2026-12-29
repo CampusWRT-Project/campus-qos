@@ -1,0 +1,125 @@
+// Run with node tests/luci.cjs and ucode on PATH. All UCI writes and
+// service actions stay in memory. No router or root privileges are needed.
+'use strict';
+
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+
+const root = path.join(__dirname, '../openwrt/luci-app-campus-qos');
+const ui = readFileSync(path.join(root, 'htdocs/luci-static/resources/view/campusqos/main.js'), 'utf8');
+const backend = readFileSync(path.join(root, 'root/usr/share/rpcd/ucode/luci.campusqos'), 'utf8');
+const rpc = {
+  declare({ params }) {
+    return (...values) => JSON.parse(JSON.stringify(
+        Object.fromEntries(params.map((name, i) => [name, values[i]]))));
+  },
+};
+let prompt;
+const window = {
+  confirm(message) {
+    prompt = message;
+    return false;
+  },
+};
+const api = new Function('rpc', 'window', '_',
+    ui.split('return view.extend(')[0] +
+    'return { applyCaps, confirmUpload, canonicalHost, validateReflectors };')(rpc, window, s => s);
+assert.equal(api.canonicalHost('192.0.2.1'), true);
+for (const ip of ['192.0.2.1/32', '192.0.2.1/24', '192.0.2.1/255.255.255.255',
+  '192.0.02.1', '::1', '00:11:22:33:44:55', '0.0.0.256', '1.2.3.4\n']) {
+  assert.equal(api.canonicalHost(ip), false, ip);
+  if (!ip.includes('\n')) assert.notEqual(api.validateReflectors('main', '1.1.1.1,' + ip), true);
+}
+assert.notEqual(api.validateReflectors('main', '1.1.1.1,'), true);
+const hosts = Array.from({ length: 17 }, (_, i) => '192.0.2.' + i);
+assert.notEqual(api.validateReflectors('main', hosts.join(',')), true);
+assert.equal(api.validateReflectors('main', hosts.slice(0, 16).concat(hosts[0]).join(',')), true);
+for (const lines of [1, 2, 3]) {
+  for (const sync of [0, 1]) {
+    const state = { lines, sync, ul: '12', autorate: 0 };
+    assert.equal(api.confirmUpload(state, 1 - sync, 12), false);
+    const before = sync ? 12 * lines : 12;
+    const after = sync ? 12 : 12 * lines;
+    assert.ok(prompt.includes(before + ' Mbps 变为 ' + after + ' Mbps'));
+    assert.equal(api.confirmUpload(state, sync, 12), true);
+    assert.equal(api.confirmUpload({ ...state, ul: '0' }, 1 - sync, 0), true);
+  }
+}
+const initial = { sync: 0, lines: 1, ul: '12.35', autorate: 0 };
+const payloads = [0, 12, 12.3, 12.35].map(value => api.applyCaps(value, value, -1, false, initial));
+payloads.push(api.applyCaps(12.3, 12.35, -1, true, initial));
+assert.equal(Object.hasOwn(payloads[4], 'ul_mbps_str'), false);
+for (const payload of payloads) {
+  assert.equal(payload.dl_mbps, 0);
+  assert.equal(payload.ul_mbps, 0);
+  assert.equal(typeof payload.dl_mbps_str, 'string');
+}
+console.log('Node IPv4 hosts, reflector bounds, upload confirmation in both directions for 1/2/3 lines PASS');
+console.log('LuCI JSON', JSON.stringify(payloads));
+
+// Substitute only the OpenWrt I/O boundary. The actual method argument
+// declarations, validators, UCI updates and reload checks execute in ucode.
+const fixture = readFileSync(path.join(__dirname, 'rpc.uc'), 'utf8');
+const [setup, checks] = fixture.split('// RPC UNDER TEST');
+const source = backend
+    .replace("import { readfile, popen, access, stat } from 'fs';", "import { popen } from 'fs';")
+    .replace("import { cursor } from 'uci';", setup)
+    .replace("return { 'luci.campusqos': methods };", 'const payloads = ' + JSON.stringify(payloads) + ';\n' + checks);
+const result = spawnSync('ucode', ['-'], { input: source, encoding: 'utf8' });
+if (result.error) throw result.error;
+process.stdout.write(result.stdout);
+process.stderr.write(result.stderr);
+assert.equal(result.status, 0);
+assert.match(result.stdout, /rpc tests PASS/);
+
+// Exercise the actual modal's apply button as well as its data helpers.
+async function checkSpeedModal(response, enabled) {
+  const buttons = new Map();
+  const calls = [];
+  const element = (tag, attrs, text) => {
+    const node = {
+      ...attrs, style: {}, addEventListener() {}, appendChild() {}, replaceChildren() {},
+      dispatchEvent() { this.change(); },
+      get valueAsNumber() { return Number(this.value); },
+    };
+    if (tag === 'button') buttons.set(text, node);
+    return node;
+  };
+  const service = {
+    declare(spec) {
+      if (spec.method === 'speedtest') return async () => response;
+      return async (...args) => {
+        calls.push(rpc.declare(spec)(...args));
+        return { ok: true };
+      };
+    },
+  };
+  const dialog = { showModal() {}, hideModal() {}, addNotification() {} };
+  const dashboard = new Function('rpc', 'view', 'ui', 'E', 'document', 'window', ui)(
+      service, { extend: obj => obj }, dialog, element, { createTextNode: s => s }, window);
+  dashboard._openSpeedtestModal();
+  buttons.get('开始测速').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const save = buttons.get('保存并重载');
+  assert.equal(!save.disabled, enabled);
+  save.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, enabled ? 1 : 0);
+  if (enabled) assert.deepEqual(calls[0], payloads[4]);
+}
+
+async function checkResults() {
+  const result = { ok: true, complete: true, cap_state: initial, existing_ul_cap: 12.35,
+    rec_dl_mbps: 12.3, dl_mbps: 13.37, source: 'fixture' };
+  await checkSpeedModal(result, true);
+  await checkSpeedModal({ ...result, complete: false, diagnostic_only: true }, false);
+  await checkSpeedModal({ ...result, mwan_multi: true, asymmetric: true }, false);
+  console.log('LuCI modal applied the decimal payload, blocked incomplete and asymmetric results PASS');
+}
+
+checkResults().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

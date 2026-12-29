@@ -49,6 +49,10 @@ pub type WanTotals = (u64, u64, u64, u64, u64);
 
 pub struct Telemetry<'a> {
     pub iface: &'a str,
+    pub ifindex: u32,
+    pub policy_generation: u64,
+    pub request_id: &'a str,
+    pub degraded_reason: &'a str,
     pub uptime_s: u64,
     pub now_mono_s: f64,
     pub cfg: &'a GlobalConfig,
@@ -231,6 +235,10 @@ impl RateTracker {
     pub fn render_json(&mut self, telemetry: Telemetry<'_>) -> &str {
         let Telemetry {
             iface,
+            ifindex,
+            policy_generation,
+            request_id,
+            degraded_reason,
             uptime_s,
             now_mono_s,
             cfg,
@@ -411,7 +419,7 @@ impl RateTracker {
         }
         let _ = write!(
             out,
-            "],\"latency\":{{\"cur_ms\":{:.2},\"base_ms\":{:.2},\"delta_ms\":{:.2},\"jitter_ms\":{:.2},\"loss_pct\":{:.1},\"grade\":\"{}\",\"reflector\":\"{}\",\"samples\":{}}},\"autorate\":{{\"enabled\":{},\"state\":\"{}\",\"cur_dl_bps\":{},\"cur_ul_bps\":{},\"dl_min_bps\":{},\"dl_max_bps\":{},\"ul_min_bps\":{},\"ul_max_bps\":{},\"rtt_thresh_ms\":{:.1},\"adjustments\":{}}},\"mwan\":{{\"sync_enabled\":{},\"flow_cap_enabled\":{},\"detected\":{},\"mode\":\"{}\",\"healthy_wans\":{},\"configured_wans\":{},\"scale_factor\":{},\"base_dl_bps\":{},\"base_ul_bps\":{},\"flow_dl_bps\":{},\"flow_ul_bps\":{}}},",
+            "],\"latency\":{{\"cur_ms\":{:.2},\"base_ms\":{:.2},\"delta_ms\":{:.2},\"jitter_ms\":{:.2},\"loss_pct\":{:.1},\"grade\":\"{}\",\"reflector\":\"{}\",\"samples\":{}}},\"autorate\":{{\"enabled\":{},\"state\":\"{}\",\"cur_dl_bps\":{},\"cur_ul_bps\":{},\"dl_min_bps\":{},\"dl_max_bps\":{},\"ul_min_bps\":{},\"ul_max_bps\":{},\"rtt_thresh_ms\":{:.1},\"adjustments\":{}}},\"mwan\":{{\"sync_enabled\":{},\"flow_cap_enabled\":{},\"detected\":{},\"mode\":\"{}\",\"healthy_wans\":{},\"configured_wans\":{},\"effective_healthy_wans\":{},\"effective_configured_wans\":{},\"scale_factor\":{},\"base_dl_bps\":{},\"base_ul_bps\":{},\"flow_dl_bps\":{},\"flow_ul_bps\":{}}},",
             lat.cur_ms,
             lat.base_ms,
             lat.delta_ms,
@@ -436,13 +444,22 @@ impl RateTracker {
             mwan.mode,
             mwan.healthy_wans,
             mwan.configured_wans,
+            mwan.effective_healthy_wans,
+            mwan.effective_configured_wans,
             mwan.scale_factor,
             mwan.base_dl_bps,
             mwan.base_ul_bps,
             mwan.flow_dl_bps,
             mwan.flow_ul_bps,
         );
-        let _=write!(out,"\"probe_sequence\":{},\"probe_ok\":{},\"reflectors_covered\":{},\"reflector_failures\":{{",lat.sequence,lat.last_ok,lat.covered);
+        let _ = write!(out,
+            "\"ifindex\":{ifindex},\"policy_generation\":{policy_generation},\"accepted_request\":\"{}\",\"degraded\":{},\"degraded_reason\":\"{}\",",
+            json_esc(request_id), !degraded_reason.is_empty(), json_esc(degraded_reason)
+        );
+        let _ = write!(out,
+            "\"probe_sequence\":{},\"probe_ok\":{},\"reflectors_covered\":{},\"low_confidence\":{},\"reflector_failures\":{{",
+            lat.sequence, lat.success_mask & 1 != 0, lat.covered, lat.covered == 1
+        );
         for (i, (ip, n)) in lat.failures.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -608,6 +625,10 @@ mod tests {
             }
             let json = tracker.render_json(Telemetry {
                 iface: "br-lan",
+                ifindex: 1,
+                policy_generation: 1,
+                request_id: "abc",
+                degraded_reason: "",
                 uptime_s: t,
                 now_mono_s: t as f64,
                 cfg: &cfg,
@@ -694,6 +715,10 @@ mod tests {
             tracker
                 .render_json(Telemetry {
                     iface: "br-lan",
+                    ifindex: 1,
+                    policy_generation: 1,
+                    request_id: "abc",
+                    degraded_reason: "",
                     uptime_s,
                     now_mono_s,
                     cfg: &cfg,

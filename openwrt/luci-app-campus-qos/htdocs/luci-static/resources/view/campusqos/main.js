@@ -6,6 +6,9 @@
 'require poll';
 
 const callStats = rpc.declare({ object: 'luci.campusqos', method: 'stats', expect: {} });
+const callCapState = rpc.declare({
+	object: 'luci.campusqos', method: 'stats', params: [ 'include_cap_state' ], expect: {}
+});
 const callSetClient = rpc.declare({
 	object: 'luci.campusqos',
 	method: 'set_client',
@@ -27,9 +30,52 @@ const callSpeedtest = rpc.declare({
 const callApplyCaps = rpc.declare({
 	object: 'luci.campusqos',
 	method: 'apply_caps',
-	params: [ 'dl_mbps', 'ul_mbps', 'mwan_sync', 'mwan_flow_cap', 'preserve_ul' ],
+	params: [ 'dl_mbps', 'ul_mbps', 'mwan_sync', 'mwan_flow_cap', 'preserve_ul',
+		'dl_mbps_str', 'ul_mbps_str', 'expected_mwan_sync', 'expected_ul_mbps_str',
+		'expected_lines', 'expected_autorate' ],
 	expect: {}
 });
+
+function canonicalHost(ip) {
+	if (typeof ip !== 'string' || /[^0-9.]/.test(ip)) return false;
+	const parts = ip.split('.');
+	return parts.length === 4 && parts.every(part =>
+		/^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+function validateReflectors(section, value) {
+	if (value == null || value === '') return true; // Removing the option selects the defaults.
+	const hosts = new Set();
+	for (const group of value.split(',')) {
+		for (const host of group.trim().split(/\s+/)) {
+			if (!canonicalHost(host)) return _('探测节点必须是完整的 IPv4 地址');
+			hosts.add(host);
+		}
+	}
+	return hosts.size <= 16 || _('最多支持 16 个不同的 IPv4 探测节点');
+}
+
+function confirmUpload(state, sync, upload) {
+	if (sync === -1 || state.sync === sync || Number(state.ul) === 0) return true;
+	const before = Number(state.ul) * (state.sync ? state.lines : 1);
+	const after = Number(upload) * (sync ? state.lines : 1);
+	const equivalent = before / (sync ? state.lines : 1);
+	const format = rate => rate === 0 ? '不限速' : Number(rate.toFixed(4)) + ' Mbps';
+	const advice = equivalent >= 0.01 && equivalent <= 10000
+		? '如需保持原总量，请取消并将上行改为约 ' + format(Number(equivalent.toFixed(2))) + '。'
+		: '原总量换算后超出可输入的带宽范围，请谨慎确认。';
+	return window.confirm('确认更改上行带宽单位？当前健康线路 ' + state.lines + ' 条。\n' +
+		'静态策略的有效上行将从 ' + format(before) + ' 变为 ' + format(after) + '。\n' +
+		'确定后按' + (sync ? '单线' : '聚合') + '上行 ' + format(Number(upload)) + ' 保存。' +
+		advice +
+		(state.autorate ? '\nAutoRate 运行期间优先使用动态速率。' : ''));
+}
+
+function applyCaps(download, upload, sync, preserve, state) {
+	return callApplyCaps(0, 0, sync, sync === 1 ? 1 : -1, preserve ? 1 : 0,
+		String(download), preserve ? undefined : String(upload),
+		state.sync, state.ul, state.lines, state.autorate);
+}
 
 function dropPercent(drops, admitted) {
 	return drops + admitted > 0 ? 100 * drops / (drops + admitted) : 0;
@@ -50,8 +96,9 @@ function validatePorts(section, value) {
 function readRate(input, max, integer = false) {
   const value = input.valueAsNumber;
   if (!Number.isFinite(value) || value < 0 || value > max ||
-      (integer && !Number.isInteger(value))) {
-    input.setCustomValidity(integer ? '请输入范围内的非负整数' : '请输入范围内的带宽值');
+      (integer && !Number.isInteger(value)) ||
+      (!integer && !/^[0-9]{1,5}(\.[0-9]{1,2})?$/.test(input.value))) {
+    input.setCustomValidity(integer ? '请输入范围内的非负整数' : '请输入范围内的带宽值，最多两位小数');
     input.reportValidity();
     input.setCustomValidity('');
     return null;
@@ -215,8 +262,8 @@ return view.extend({
 			'点击「开始测速」，自动测量当前带宽（检测到 CampusMWAN 加权多线时自动多口并发实测并汇总聚合总速）。');
 		const dlLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐下行上限 (Mbps)');
 		const ulLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '当前上行上限 (Mbps，未修改则保留)');
-		const dlInp = E('input', { 'type': 'number', 'step': '0.1', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '下行 Mbps' });
-		const ulInp = E('input', { 'type': 'number', 'step': '0.1', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '上行 Mbps' });
+		const dlInp = E('input', { 'type': 'number', 'step': '0.01', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '下行 Mbps' });
+		const ulInp = E('input', { 'type': 'number', 'step': '0.01', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '上行 Mbps' });
 		let lastStRes = null;
 		let uploadEdited = false;
 		ulInp.addEventListener('input', () => { uploadEdited = true; });
@@ -244,20 +291,22 @@ return view.extend({
 			'class': 'cbi-button cbi-button-apply',
 			'disabled': 'disabled',
 			'click': function() {
+				if (!lastStRes || !lastStRes.cap_state || !lastStRes.complete ||
+				    lastStRes.diagnostic_only || lastStRes.asymmetric) return;
 				const d = readRate(dlInp, 10000);
-				const u = readRate(ulInp, 10000);
+				const u = uploadEdited ? readRate(ulInp, 10000) : lastStRes.cap_state.ul;
 				if (d === null || u === null) return;
-				const ms = (lastStRes && lastStRes.mwan_multi) ? (mwanSyncCb.checked ? 1 : 0) : -1;
-				const mf = (ms === 1) ? 1 : -1;
-				applyBtn.disabled = true;
-				callApplyCaps(d, u, ms, mf, uploadEdited ? 0 : 1).then((r) => {
+				const ms = lastStRes.mwan_multi ? (mwanSyncCb.checked ? 1 : 0) : -1;
+				if (!confirmUpload(lastStRes.cap_state, ms, u)) return;
+				applyBtn.disabled = runBtn.disabled = true;
+				applyCaps(d, u, ms, !uploadEdited, lastStRes.cap_state).then((r) => {
 					if (!r || !r.ok) return showWriteError(r);
 					ui.hideModal();
 					const extra = r.mwan_sync ? '（已开启 MWAN 动态伸缩 + 单流防爆）' : '';
 					ui.addNotification(null, E('p', {}, document.createTextNode(
-						'已保存并请求重载：下行 ' + r.dl_mbps + ' Mbps / 上行 ' + r.ul_mbps + ' Mbps' + extra)), 'info');
+						'已保存并重载：下行 ' + r.dl_mbps + ' Mbps / 上行 ' + r.ul_mbps + ' Mbps' + extra)), 'info');
 					if (onDone) onDone();
-				}).catch(showWriteError).finally(() => { applyBtn.disabled = false; });
+				}).catch(showWriteError).finally(() => { applyBtn.disabled = runBtn.disabled = false; });
 			}
 		}, '保存并重载');
 
@@ -266,6 +315,9 @@ return view.extend({
 			'class': 'cbi-button cbi-button-positive',
 			'click': function() {
 				runBtn.disabled = true;
+				mwanSyncWrap.style.display = 'none';
+				lastStRes = null;
+				dlInp.value = '';
 				applyBtn.disabled = true;
 				runBtn.textContent = '正在测速...';
 				statusBox.textContent = '正在并发下载采样测速，请稍候...';
@@ -280,6 +332,22 @@ return view.extend({
 						if (res.autorate)
 							statusBox.appendChild(E('div', {}, 'AutoRate 已启用，运行时优先使用动态限速。'));
 
+						if (!res.cap_state) {
+							statusBox.textContent = '请先更新 CampusQoS RPC 服务，再应用测速结果。';
+							return;
+						}
+						if (res.asymmetric || res.diagnostic_only || !res.complete) {
+							statusBox.appendChild(E('div', {}, res.asymmetric
+								? '线路速率差异超过 2 倍，不建议使用统一单线限速。请按实测结果手动配置。'
+								: '测速未覆盖全部线路或传输中断，仅供诊断，不生成推荐值。'));
+							for (const w of (res.wans || [])) {
+								const details = (w.dev || '默认线路') + ' · ' + Number(w.dl_mbps).toFixed(2) +
+									' Mbps · curl ' + w.exit_code + ' · ' + fmtBytes(w.bytes) +
+									' / ' + Number(w.elapsed_s).toFixed(2) + ' s';
+								statusBox.appendChild(E('div', {}, document.createTextNode(details)));
+							}
+							return;
+						}
 						if (res.mwan_multi) {
 							statusBox.appendChild(E('div', {}, [
 								E('strong', { 'style': 'color:#10b981;' }, document.createTextNode('多线并发测速结果 · ' + res.source)),
@@ -294,12 +362,6 @@ return view.extend({
 								}, document.createTextNode(w.name + ' (' + w.dev + '): ' + (w.ok ? (Number(w.dl_mbps).toFixed(1) + ' Mbps') : '超时/无速')));
 							});
 							statusBox.appendChild(E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;' }, pills));
-							if (!res.complete) {
-								mwanSyncWrap.style.display = 'none';
-								dlInp.value = '';
-								statusBox.appendChild(E('div', {}, '测速未覆盖全部健康线路，仅展示实测结果。请在所有线路测速成功后再应用推荐值。'));
-								return;
-							}
 							mwanSyncWrap.style.display = 'flex';
 							mwanSyncCb.checked = !!res.existing_mwan_sync;
 							mwanSyncCb.dispatchEvent(new Event('change'));
@@ -482,7 +544,7 @@ return view.extend({
 		const kGm = mkKpi('P0 电竞极速通道', '#8b5cf6');
 		const kDr = mkKpi('EDT 整形丢包', '#f59e0b');
 		const kPr = mkKpi('协议分布 (TCP / UDP)', '#06b6d4');
-		const kCl = mkKpi('活跃局域网终端', '#ec4899');
+		const kCl = mkKpi('活跃 IPv4 主机', '#ec4899');
 
 		const chBw = this._makeChart('实时总带宽趋势 (下行 vs 上行)', '下行 ↓', '#10b981', '上行 ↑', '#3b82f6');
 		const chLat = this._makeChart('链路排队延迟趋势 (+ΔRTT ms)', '排队膨胀 +ΔRTT (ms)', '#06b6d4', '拥塞阈值线 (ms)', '#f59e0b');
@@ -633,8 +695,11 @@ return view.extend({
 			ecnNotice.style.display = d.guard_clear_ecn && cfg.ecn_enabled ? '' : 'none';
 
 			// Top status strip
-			statusPill.className = 'cq-pill ' + (d.running ? 'ok' : 'warn');
-			statusPill.lastChild.textContent = d.running ? ('eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
+			statusPill.className = 'cq-pill ' + (d.running && !d.degraded ? 'ok' : 'warn');
+			statusPill.lastChild.textContent = !d.running ? '引擎未运行' : d.degraded
+				? '运行异常 · ' + d.degraded_reason
+				: 'eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan');
+			if (d.running && d.policy_generation) statusPill.lastChild.textContent += ' · 策略版本 ' + d.policy_generation;
 
 			if (nss.qdisc_active) {
 				const ulM = (Number(nss.ul_kbit) || 0) / 1000;
@@ -667,6 +732,7 @@ return view.extend({
 				: (d.probe_sequence ? '探测丢失 · 近期丢包 ' + lat.loss_pct + '%' : 'RTT 采样中...');
 			if (d.reflectors_covered != null) latPill.textContent += ' · 近期响应节点 ' + d.reflectors_covered;
 
+			if (d.low_confidence) latPill.textContent += ' · 仅一个节点响应，可信度低';
 			if (cfg.game_active) {
 				gamePill.className = 'cq-pill game';
 				gamePill.textContent = '电竞护航已激活 · 动态预留 ' + (cfg.game_reserve_pct ?? 15) + '% 余量';
@@ -685,18 +751,20 @@ return view.extend({
 				: '全局上限: 监控模式（不限速）';
 			capPill.textContent = capTxt;
 
+			const healthy = mw.effective_healthy_wans ?? mw.healthy_wans;
+			const configured = mw.effective_configured_wans ?? mw.configured_wans;
 			if (mw.detected) {
 				mwanPill.style.display = '';
 				if (mw.sync_enabled && mw.scale_factor >= 2) {
 					mwanPill.className = 'cq-pill ok';
 					const fStr = (mw.flow_dl_bps > 0) ? (' · 单流≤' + fmtRate(mw.flow_dl_bps)) : '';
-					mwanPill.textContent = 'MWAN 联动 · ' + mw.healthy_wans + '/' + mw.configured_wans + ' 线聚合 (×' + mw.scale_factor + fStr + ')';
+					mwanPill.textContent = 'MWAN 联动 · ' + healthy + '/' + configured + ' 线聚合 (×' + mw.scale_factor + fStr + ')';
 				} else if (mw.sync_enabled) {
 					mwanPill.className = 'cq-pill info';
-					mwanPill.textContent = 'MWAN 联动待命 (' + mw.healthy_wans + '/' + mw.configured_wans + ' 线 · ' + (mw.mode || '-') + ')';
-				} else if (mw.healthy_wans >= 2 && mw.mode === 'weighted') {
+					mwanPill.textContent = 'MWAN 联动待命 (' + healthy + '/' + configured + ' 线 · ' + (mw.mode || '-') + ')';
+				} else if (healthy >= 2 && mw.mode === 'weighted') {
 					mwanPill.className = 'cq-pill warn';
-					mwanPill.textContent = '检测到 MWAN ' + mw.healthy_wans + ' 线均衡 · 可开启下方联动';
+					mwanPill.textContent = '检测到 MWAN ' + healthy + ' 线均衡 · 可开启下方联动';
 				} else {
 					mwanPill.style.display = 'none';
 				}
@@ -876,7 +944,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'cq-card', 'style': 'margin-bottom:14px;' }, [
 				E('div', { 'style': 'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;' }, [
-					E('span', { 'style': 'font-size:14px;font-weight:700;' }, '终端流量（搜索和排序限于返回的速率前 64 台）'),
+					E('span', { 'style': 'font-size:14px;font-weight:700;' }, 'IPv4 主机流量（搜索和排序限于返回的速率前 64 台）'),
 					E('div', { 'class': 'cq-ctrls' }, [searchInp, sortSel])
 				]),
 				nssNoteEl,
@@ -917,9 +985,29 @@ return view.extend({
 		o = s.option(form.Value, 'ul_mbps', _('上行带宽上限 (Mbps，0=不限速)'),
 			_('单线模式填总上行 × 92%；开启「CampusMWAN 多线动态联动」后填单条线路上行 × 92%。'));
 		o.datatype = 'ufloat'; o.default = '0';
+		const upload = o;
 		o = s.option(form.Flag, 'mwan_sync', _('启用 CampusMWAN 多线动态联动（自动按在线线路数伸缩带宽）'),
 			_('开启后每秒同步 CampusMWAN 在线健康出口数：加权多线自动将上方单线带宽 × N（例如 3 线 × 46M = 138M），掉线 1 条秒级缩容，恢复秒级回弹。'));
-		o.rmempty = false; o.default = '1';
+		o.rmempty = false; o.default = '0';
+		const sync = o;
+		// The standard UCI form bypasses apply_caps. Check the current committed
+		// values before parsing any of its fields into the local UCI cursor.
+		const parseMap = m.parse.bind(m);
+		m.parse = async function() {
+			const current = Number(sync.cfgvalue('main') ?? '0');
+			const next = Number(sync.formvalue('main') ?? current);
+			if (next !== current) {
+				const state = (await callCapState(1)).cap_state;
+				if (!state || state.sync !== current || state.ul !== String(upload.cfgvalue('main') ?? '0'))
+					throw new Error(_('上行配置已变化，请刷新页面并重新确认'));
+				const value = upload.formvalue('main') || '0';
+				if (!confirmUpload(state, next, value)) throw new Error(_('已取消上行单位变更'));
+				const latest = (await callCapState(1)).cap_state;
+				if (!latest || Object.keys(state).some(key => state[key] !== latest[key]))
+					throw new Error(_('线路或上行配置已变化，请重新确认'));
+			}
+			return parseMap();
+		};
 		o = s.option(form.Flag, 'mwan_flow_cap', _('多线单流防爆保护（单条大象流封顶单线带宽）'),
 			_('2 线及以上叠加时，通过 eBPF FLOW_CAP 将单条 TCP/UDP 下载流限制在单线带宽内，防止单连接把某一条校园网线路塞满拖慢游戏，同时多线程仍可跑满 N 线总速。'));
 		o.rmempty = false; o.default = '1'; o.depends('mwan_sync', '1');
@@ -972,13 +1060,26 @@ return view.extend({
 		o = s.option(form.Value, 'rtt_thresh_ms', _('拥塞判定延迟抬升阈值 (+ΔRTT ms，默认 15)'));
 		o.datatype = 'range(5,200)'; o.default = '15'; o.depends('autorate', '1');
 		o = s.option(form.Value, 'reflectors', _('延迟探测反射节点 IP（逗号分隔）'));
-		o.default = '223.5.5.5,119.29.29.29,223.6.6.6';
+		o.placeholder = '223.5.5.5,119.29.29.29,223.6.6.6';
+		o.validate = validateReflectors;
 
-		s = m.section(form.GridSection, 'client', _('持久化单设备流控规则（保存即热更新 BPF Map）'));
+		s = m.section(form.GridSection, 'client', _('IPv4 主机流控规则（不含原生 IPv6 流量）'));
 		s.addremove = true;
 		s.anonymous = true;
 		o = s.option(form.Flag, 'enabled', _('启用')); o.default = '1'; o.rmempty = false;
-		o = s.option(form.Value, 'ip', _('内网 IP 地址')); o.datatype = 'ip4addr';
+		o = s.option(form.Value, 'ip', _('内网 IPv4 主机地址'));
+		o.rmempty = false;
+		const host = o;
+		o.validate = (id, value) => {
+			if (!canonicalHost(value)) return _('请输入规范的 IPv4 主机地址，不支持掩码或前导零');
+			const conflict = clients.cfgsections().find(other => other !== id &&
+				(host.formvalue(other) ?? host.cfgvalue(other)) === value);
+			return conflict ? _('IPv4 地址与以下配置重复：') + conflict : true;
+		};
+		o.textvalue = id => {
+			const value = host.cfgvalue(id);
+			return canonicalHost(value) ? value : _('无效 IPv4 主机地址，请编辑修正');
+		};
 		o = s.option(form.ListValue, 'priority', _('优先级'));
 		o.value('normal', _('标准'));
 		o.value('gaming', _('电竞 VIP（全流量 P0 免排队）'));
@@ -991,13 +1092,18 @@ return view.extend({
 		const parseClients = clients.parse.bind(clients);
 		clients.parse = function() {
 			const active = new Set();
+			const sections = new Map();
 			for (const id of clients.cfgsections()) {
 				const value = (key) => {
 					const option = m.lookupOption(key, id)[0];
 					return option.formvalue(id) ?? option.cfgvalue(id) ?? option.default;
 				};
 				const ip = value('ip');
-				if (!ip || value('enabled') !== '1') continue;
+				if (!canonicalHost(ip)) return Promise.reject(new Error(_('无效 IPv4 主机地址：') + id));
+				if (sections.has(ip))
+					return Promise.reject(new Error(_('IPv4 地址重复：') + ip + ' (' + sections.get(ip) + ', ' + id + ')'));
+				sections.set(ip, id);
+				if (value('enabled') !== '1') continue;
 				if (+value('dl_kbps') || +value('ul_kbps') || value('priority') !== 'normal')
 					active.add(ip);
 				else

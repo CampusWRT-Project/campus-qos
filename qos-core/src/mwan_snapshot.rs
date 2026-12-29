@@ -1,7 +1,7 @@
 //! A single, bounded projection of one atomic publication. Unknown fields are
 //! parsed (including strings and nested containers), never searched as text.
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -14,6 +14,8 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 pub struct MwanSnapshot {
     pub mode: &'static str,
     pub healthy_wans: u32,
+    pub effective_healthy_wans: u32,
+    pub effective_configured_wans: u32,
     pub configured_wans: u32,
     // Include down links for topology safety: a shared shaper must cover failover.
     pub devices: Vec<String>,
@@ -29,6 +31,21 @@ pub fn valid_dev(dev: &str) -> bool {
         && dev
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+// Unknown gateways share the device's known capacity. Only an additional
+// distinct, non-empty gateway is evidence of another path on that device.
+#[derive(Default)]
+struct Paths(HashMap<String, HashSet<std::net::IpAddr>>);
+
+impl Paths {
+    fn add(&mut self, dev: &str, gateway: Option<std::net::IpAddr>) {
+        self.0.entry(dev.to_owned()).or_default().extend(gateway);
+    }
+
+    fn count(&self) -> u64 {
+        self.0.values().map(|ips| ips.len().max(1) as u64).sum()
+    }
 }
 
 impl MwanSnapshot {
@@ -56,6 +73,9 @@ impl MwanSnapshot {
         let mut json = Json(raw);
         let (mut ts, mut mode, mut enabled, mut healthy, mut configured) =
             (None, None, None, None, None);
+        let (mut effective_healthy, mut effective_configured) = (None, None);
+        let mut healthy_paths = Paths::default();
+        let mut configured_paths = Paths::default();
         let mut count = 0;
         let mut devices = Vec::new();
         let mut healthy_devices = Vec::new();
@@ -72,6 +92,8 @@ impl MwanSnapshot {
                         _ => return None,
                     })
                 }
+                "effective_healthy_wans" => effective_healthy = Some(j.uint()?),
+                "effective_configured_wans" => effective_configured = Some(j.uint()?),
                 "global" => j.object(|key, j| {
                     match key {
                         "healthy_wans" => healthy = Some(j.uint()?),
@@ -87,9 +109,16 @@ impl MwanSnapshot {
                         if count > 24 {
                             return None;
                         }
+                        let mut gateway = None;
                         let (mut dev, mut active, mut up) = (None, None, None);
                         j.object(|k, j| {
                             match k {
+                                "gateway" => {
+                                    let value = j.string()?;
+                                    if !value.is_empty() {
+                                        gateway = Some(value.parse::<std::net::IpAddr>().ok()?);
+                                    }
+                                }
                                 "dev" => dev = Some(j.string()?.into_owned()),
                                 "enabled" => active = Some(j.boolean()?),
                                 "up" => up = Some(j.boolean()?),
@@ -99,7 +128,9 @@ impl MwanSnapshot {
                         })?;
                         if active? {
                             let dev = dev.filter(|d| valid_dev(d))?;
+                            configured_paths.add(&dev, gateway);
                             if up? {
+                                healthy_paths.add(&dev, gateway);
                                 healthy_devices.push(dev.clone());
                             }
                             devices.push(dev);
@@ -120,6 +151,12 @@ impl MwanSnapshot {
         {
             return None;
         }
+        // Preserve logical row counts for telemetry. Older producers omitted
+        // gateways, so repeated names then describe only one known path.
+        let capacity = effective_healthy.unwrap_or_else(|| healthy_paths.count());
+        if capacity > healthy? || effective_configured.is_some_and(|n| n > count || n < capacity) {
+            return None;
+        }
         devices.sort_unstable();
         devices.dedup();
         healthy_devices.sort_unstable();
@@ -128,6 +165,10 @@ impl MwanSnapshot {
             mode: mode?,
             healthy_wans: healthy? as u32,
             configured_wans: count as u32,
+            effective_healthy_wans: capacity as u32,
+            effective_configured_wans: effective_configured
+                .unwrap_or_else(|| configured_paths.count())
+                as u32,
             devices,
             healthy_devices,
         })

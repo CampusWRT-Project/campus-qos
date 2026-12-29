@@ -3,7 +3,7 @@
 
 'use strict';
 
-import { readfile, popen, access } from 'fs';
+import { readfile, popen, access, stat } from 'fs';
 import { cursor } from 'uci';
 import { addrinfo, SOCK_STREAM } from 'socket';
 
@@ -72,7 +72,107 @@ function download_command(source, dev) {
 	else if (source.resolve)
 		cmd += " --resolve '" + source.resolve + "'";
 	if (dev) cmd += " --interface '" + dev + "'";
-	return cmd + " -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}\\n' -- '" + source.url + "' 2>/dev/null";
+	return cmd + " -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download} %{time_total}\\n' -- '" + source.url + "' 2>/dev/null";
+}
+
+// Keep payloads out of tmpfs. On Linux, wchar counts curl's writes to
+// /dev/null. Missing process I/O counters make timeouts diagnostic-only.
+function sample_transfers(source, candidates) {
+	let command = `
+		dir=$(mktemp -d /tmp/cq_st.XXXXXX) || exit 1
+		pids=''
+		trap 'for pid in $pids; do kill -KILL "$pid" 2>/dev/null; done; rm -rf -- "$dir"' EXIT
+		trap 'exit 124' HUP INT TERM
+	`;
+	for (let i = 0; i < length(candidates); i++) {
+		command += download_command(source, candidates[i].dev) +
+			' > "$dir/' + i + '" & pids="$pids $!"\n';
+	}
+	command += `
+		# The fifth tick is an outer deadline, even if curl ignores its timer.
+		for tick in 1 2 3 4 5; do
+			sleep 1
+			active=0
+			for pid in $pids; do
+				kill -0 "$pid" 2>/dev/null || continue
+				active=1
+				if [ "$tick" = 5 ]; then
+					kill -KILL "$pid" 2>/dev/null
+				elif [ "$tick" = 2 ] || [ "$tick" = 3 ]; then
+					while read -r field count; do
+						if [ "$field" = wchar: ]; then
+							echo "$count" > "$dir/$pid.$tick"
+							break
+						fi
+					done 2>/dev/null < "/proc/$pid/io"
+				fi
+			done
+			[ "$active" = 1 ] || break
+		done
+		i=0
+		for pid in $pids; do
+			wait "$pid" 2>/dev/null
+			rc=$?
+			mid=-1 late=-1
+			[ ! -s "$dir/$pid.2" ] || read -r mid < "$dir/$pid.2"
+			[ ! -s "$dir/$pid.3" ] || read -r late < "$dir/$pid.3"
+			printf '%s %s %s %s ' "$i" "$rc" "$mid" "$late"
+			if [ -s "$dir/$i" ]; then cat "$dir/$i"; else echo '000 0 0 0 0'; fi
+			i=$((i+1))
+		done
+		pids=''
+	`;
+	const p = popen(command, 'r');
+	if (!p) return [];
+	const output = trim(p.read('all') ?? '');
+	if (p.close() != 0) return [];
+	const results = [];
+	for (let line in split(output, '\n')) {
+		const fields = split(trim(line), /\s+/);
+		if (length(fields) != 9 || +fields[0] !== length(results)) continue;
+		const wan = candidates[length(results)];
+		if (!wan) break;
+		const rc = int(fields[1]);
+		const mid = +fields[2], late = +fields[3];
+		const code = int(fields[4]), speed = +fields[5];
+		const bytes = +fields[7], elapsed = +fields[8];
+		// Require more than a final stdio buffer flush after the late sample.
+		const sustained = rc == 28 && elapsed >= 3.8 && mid > 0 && late > mid && bytes - late >= 8192;
+		const ok = (rc == 0 || sustained) && (code == 200 || code == 206) &&
+			elapsed > 0 && speed > 10000 && bytes >= 65536;
+		push(results, {
+			name: wan.name, dev: wan.dev, ok, exit_code: rc, http_code: code,
+			elapsed_s: elapsed, bytes, mid_bytes: mid, late_bytes: late, sustained,
+			dl_mbps: speed * 8.0 / 1000000.0, connect_ms: +fields[6] * 1000.0
+		});
+	}
+	return results;
+}
+
+function speed_verdict(results, eligible, attempted, identity_ok) {
+	let sum = 0.0, bytes = 0, succeeded = 0;
+	let slowest = null, fastest = 0, connect_ms = null;
+	for (let r in results) {
+		if (!r.ok) continue;
+		succeeded++;
+		sum += r.dl_mbps;
+		bytes += r.bytes;
+		slowest = min(slowest ?? r.dl_mbps, r.dl_mbps);
+		fastest = max(fastest, r.dl_mbps);
+		connect_ms = min(connect_ms ?? r.connect_ms, r.connect_ms);
+	}
+	const complete = identity_ok && eligible == attempted && succeeded == eligible && sum > 0.1;
+	const asymmetric = succeeded > 1 && fastest > 2 * slowest;
+	const diagnostic_only = !complete || asymmetric;
+	const mean = succeeded ? sum / succeeded : 0;
+	const per_line = diagnostic_only ? null : max(5, int(mean * 0.92 + 0.5));
+	return {
+		ok: true, wans: results, eligible, attempted, succeeded, complete, diagnostic_only, asymmetric,
+		healthy_wans: eligible, ok_wans: succeeded, bytes, connect_ms: connect_ms ?? 0,
+		dl_mbps: +sprintf('%.2f', sum), per_wan_dl_mbps: +sprintf('%.2f', mean),
+		rec_dl_mbps: per_line, rec_per_wan_dl_mbps: per_line,
+		rec_agg_dl_mbps: diagnostic_only ? null : max(5, int(sum * 0.92 + 0.5))
+	};
 }
 
 function guard_mode() {
@@ -82,8 +182,24 @@ function guard_mode() {
 	return u.get('campusguard', 'main', 'mode') ?? '';
 }
 
-function reload_service() {
+function accepted_policy() {
+	const raw = readfile('/tmp/campus-qos/qos_stats.json', 1048576);
+	if (!raw) return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function reload_service(u) {
+	const enabled = u.get('campusqos', 'main', 'enabled') != '0';
+	const previous = accepted_policy()?.accepted_request;
 	if (system(['/etc/init.d/campusqos', 'reload']) !== 0) return false;
+	const state = accepted_policy();
+	if (enabled) {
+		const request = match(readfile('/tmp/campus-qos/policy.conf', 128) ?? '', /^request_id=([A-Za-z0-9]+)\n/);
+		if (!request || state?.accepted_request !== request[1] || previous === request[1] ||
+		    state?.degraded !== false || !(state.policy_generation > 0)) return false;
+	} else if (state) {
+		return false;
+	}
 	if (access('/etc/init.d/campusguard', 'x') && guard_mode() !== null)
 		system('/etc/init.d/campusguard reload </dev/null >/dev/null 2>&1 &');
 	return true;
@@ -109,6 +225,19 @@ function policy_error(u) {
 			if (lo === null || hi === null || lo > hi)
 				return 'AutoRate requires 0 < min <= max (Mbps)';
 		}
+	}
+	const reflectors = get('reflectors', null);
+	if (reflectors !== null) {
+		const ips = {};
+		const value = type(reflectors) == 'array' ? join(',', reflectors) : reflectors;
+		for (let group in split(value, ',')) {
+			if (!trim(group)) return 'empty reflector entry';
+			for (let ip in split(trim(group), /\s+/)) {
+				if (!valid_ip(ip)) return 'reflectors must be IPv4 hosts';
+				ips[ip] = true;
+			}
+		}
+		if (!length(keys(ips)) || length(keys(ips)) > 16) return 'expected 1..16 distinct reflectors';
 	}
 	const ports = {};
 	for (let token in split(lc(get('game_ports', '')), /[,\s]+/)) {
@@ -137,7 +266,7 @@ function save_options(u, sid, options) {
 	const error = policy_error(u);
 	if (error) return error;
 	if (!u.commit('campusqos')) return 'cannot commit configuration';
-	return reload_service() ? null : 'saved but reload failed';
+	return reload_service(u) ? null : 'saved but reload failed';
 }
 
 function update_client(args, priority_only) {
@@ -149,10 +278,16 @@ function update_client(args, priority_only) {
 
 	const u = cursor();
 	if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
-	let row = null;
+	const matches = [];
 	u.foreach('campusqos', 'client', (s) => {
-		if (s.ip === ip) row = s;
+		if (s.ip === ip) push(matches, s);
 	});
+	if (length(matches) > 1) {
+		const sections = map(matches, (s) => s['.name']);
+		return { ok: false, code: 'client_conflict', ip, sections,
+			error: 'IPv4 ' + ip + ' 存在重复配置，请先合并：' + join(', ', sections) };
+	}
+	const row = matches[0];
 	const rates = priority_only ? row : args;
 	const dl = parse_finite_num(rates?.dl_kbps ?? 0, 0, 10000000);
 	const ul = parse_finite_num(rates?.ul_kbps ?? 0, 0, 10000000);
@@ -177,9 +312,80 @@ function update_client(args, priority_only) {
 	return error ? { ok: false, error } : result;
 }
 
+function decimal_cap(text, legacy) {
+	if (text == null || text === '')
+		return type(legacy) == 'int' && legacy >= 0 && legacy <= 10000 ? '' + legacy : null;
+	if (type(text) != 'string' || legacy !== 0) return null;
+	const m = match(text, /^[0-9]{1,5}(\.[0-9]{1,2})?$/);
+	if (!m || m[0] !== text || +text > 10000) return null;
+	return +text == 0 ? '0' : text;
+}
+
+// Match the daemon's freshness and logical row bounds before using capacity.
+// A shared device with different gateways has multiple paths, but curl can
+// only select the device. Never present that as independent measurements.
+function weighted_paths() {
+	const file = '/tmp/campus-mwan/mwan_stats.json';
+	const meta = stat(file);
+	const now = time();
+	if (!meta || meta.size > 65536 || meta.mtime > now || now - meta.mtime > 15) return null;
+	try {
+		const mw = json(readfile(file, 65537));
+		if (mw?.enabled !== true || mw.mode !== 'weighted' || type(mw.ts) != 'int' ||
+		    mw.ts > now || now - mw.ts > 15 || type(mw.wans) != 'array' ||
+		    length(mw.wans) > 24 || mw.global?.configured_wans !== length(mw.wans)) return null;
+		const paths = {};
+		const candidates = [];
+		let healthy = 0;
+		for (let w in mw.wans) {
+			if (type(w.enabled) != 'bool') return null;
+			if (!w.enabled) continue;
+			const dev = w.dev;
+			const gateway = exists(w, 'gateway') ? w.gateway : '';
+			const m = type(dev) == 'string' && match(dev, /^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,14}$/);
+			if (!m || m[0] !== dev || dev == '.' || index(dev, '..') >= 0 ||
+			    type(w.up) != 'bool' || type(gateway) != 'string' ||
+			    (gateway && !iptoarr(gateway))) return null;
+			if (!w.up) continue;
+			healthy++;
+			if (!paths[dev]) {
+				paths[dev] = {};
+				if (length(candidates) < 8) push(candidates, { name: '' + (w.name ?? dev), dev });
+			}
+			if (gateway) paths[dev][gateway] = true;
+		}
+		let count = 0;
+		for (let dev, known in paths) count += max(1, length(keys(known)));
+		const eligible = exists(mw, 'effective_healthy_wans') ? mw.effective_healthy_wans : count;
+		if (exists(mw, 'effective_configured_wans') &&
+		    (type(mw.effective_configured_wans) != 'int' ||
+		     mw.effective_configured_wans < eligible || mw.effective_configured_wans > length(mw.wans))) return null;
+		if (healthy !== mw.global?.healthy_wans || type(eligible) != 'int' ||
+		    eligible < 0 || eligible > healthy) return null;
+		return { eligible, candidates, paths: count };
+	} catch (e) {
+		return null;
+	}
+}
+
+function cap_state(u, weighted) {
+	return {
+		sync: u.get('campusqos', 'main', 'mwan_sync') == '1' ? 1 : 0,
+		ul: u.get('campusqos', 'main', 'ul_mbps') ?? '0',
+		lines: max(1, weighted?.eligible ?? 1),
+		autorate: u.get('campusqos', 'main', 'autorate') == '1' ? 1 : 0
+	};
+}
+
 const methods = {
 	stats: {
-		call: function() {
+		args: { include_cap_state: 0 },
+		call: function(req) {
+			let caps = null;
+			if (req?.args?.include_cap_state === 1) {
+				const u = cursor();
+				if (u && u.load('campusqos')) caps = cap_state(u, weighted_paths());
+			}
 			const mode = guard_mode();
 			const guard_clear_ecn = (mode == 'single_pc' || mode == 'dual_split');
 			const raw = readfile('/tmp/campus-qos/qos_stats.json', 1048576);
@@ -189,7 +395,7 @@ const methods = {
 			}
 			if (type(data) != 'object' || type(data.clients) != 'array') {
 				return {
-					running: false, guard_clear_ecn,
+					running: false, guard_clear_ecn, cap_state: caps,
 					ts: time(),
 					global: { dl_bps: 0, ul_bps: 0, game_pps: 0, rx_bytes: 0, tx_bytes: 0, game_pkts: 0, dl_dropped: 0, ul_dropped: 0 },
 					clients: []
@@ -198,6 +404,7 @@ const methods = {
 			const leases = read_lease_map();
 			const age = time() - (data.ts ?? 0);
 			data.guard_clear_ecn = guard_clear_ecn;
+			if (caps) data.cap_state = caps;
 			const interval = min(10000, max(250, +(data.stats_interval_ms ?? 1000)));
 			data.running = (age >= -5 && age < max(10, interval / 500 + 2));
 			for (let c in (data.clients ?? [])) {
@@ -228,15 +435,21 @@ const methods = {
 			ul_mbps: 0,
 			mwan_sync: -1,
 			mwan_flow_cap: -1,
-			preserve_ul: 0
+			preserve_ul: 0,
+			dl_mbps_str: '',
+			ul_mbps_str: '',
+			expected_mwan_sync: -1,
+			expected_ul_mbps_str: '',
+			expected_lines: -1,
+			expected_autorate: -1
 		},
 		call: function(req) {
-			const dl = parse_finite_num(req.args?.dl_mbps ?? 0, 0, 10000);
-			const ul = parse_finite_num(req.args?.ul_mbps ?? 0, 0, 10000);
-			if (dl === null || ul === null)
-				return { ok: false, error: 'invalid bandwidth range (0..10000 Mbps)' };
-			const dl_s = sprintf('%.1f', dl);
-			const ul_s = sprintf('%.1f', ul);
+			const args = req.args ?? {};
+			const preserve = args.preserve_ul === 1;
+			const dl_s = decimal_cap(args.dl_mbps_str, args.dl_mbps ?? 0);
+			const ul_s = preserve ? null : decimal_cap(args.ul_mbps_str, args.ul_mbps ?? 0);
+			if (dl_s === null || (!preserve && ul_s === null))
+				return { ok: false, error: 'expected 0..10000 Mbps with at most two decimal places' };
 			const ms = req.args?.mwan_sync ?? -1;
 			const mf = req.args?.mwan_flow_cap ?? -1;
 			for (let flag in [ms, mf])
@@ -245,13 +458,22 @@ const methods = {
 			const u = cursor();
 			if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
 			const options = { enabled: '1', dl_mbps: dl_s };
-			const preserve = req.args?.preserve_ul === 1;
+			const state = cap_state(u, weighted_paths());
+			const changing = ms != -1 && ms != state.sync;
+			// The expected tuple is issued with the preview. Reject stale
+			// confirmations even if someone toggled back during the test.
+			if ((changing && +state.ul > 0) || (args.expected_mwan_sync ?? -1) != -1) {
+				if (args.expected_mwan_sync !== state.sync || args.expected_ul_mbps_str !== state.ul ||
+				    args.expected_lines !== state.lines || args.expected_autorate !== state.autorate)
+					return { ok: false, code: 'unit_conflict', state,
+						error: '上行单位、带宽或在线线路已变化，请重新确认' };
+			}
 			if (!preserve) options.ul_mbps = ul_s;
 			if (ms != -1) options.mwan_sync = '' + ms;
 			if (mf != -1) options.mwan_flow_cap = '' + mf;
 			const error = save_options(u, 'main', options);
 			if (error) return { ok: false, error };
-			const out = { ok: true, dl_mbps: +dl_s, ul_mbps: preserve ? +(u.get('campusqos', 'main', 'ul_mbps') ?? 0) : +ul_s };
+			const out = { ok: true, policy_generation: accepted_policy()?.policy_generation, dl_mbps: +dl_s, ul_mbps: preserve ? +(u.get('campusqos', 'main', 'ul_mbps') ?? 0) : +ul_s };
 			if (ms == 0 || ms == 1) out.mwan_sync = (ms == 1);
 			if (mf == 0 || mf == 1) out.mwan_flow_cap = (mf == 1);
 			return out;
@@ -276,154 +498,38 @@ const methods = {
 
 			const u = cursor();
 			if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
-			const cur_dl = +(u.get('campusqos', 'main', 'dl_mbps') || '0');
-			const cur_ul = +(u.get('campusqos', 'main', 'ul_mbps') || '0');
-			const cur_mwan_sync = (u.get('campusqos', 'main', 'mwan_sync') == '1');
-			const autorate = u.get('campusqos', 'main', 'autorate') == '1';
-
-			// Detect active CampusMWAN weighted multi-WAN for true parallel multi-line speedtest
-			const mwan_wans = [];
-			let eligible = 0;
-			let attempted = 0;
-			let mwan_mode = '';
-			const mw_raw = readfile('/tmp/campus-mwan/mwan_stats.json', 1048576);
-			if (mw_raw) {
-				try {
-					const mw = json(mw_raw);
-					const diff = time() - int(mw?.ts ?? 0);
-					const age = diff;
-					if (mw?.enabled === true && age >= 0 && age <= 15) {
-						mwan_mode = '' + (mw.mode ?? '');
-						if (mwan_mode == 'weighted') {
-							for (let w in (mw.wans ?? [])) {
-								const dev = '' + (w?.dev ?? '');
-								if (w?.enabled !== true || w?.up !== true) continue;
-								eligible++;
-								if (length(mwan_wans) < 8 && match(dev, /^[A-Za-z0-9_][A-Za-z0-9._@-]{0,14}$/)) {
-									push(mwan_wans, { name: '' + (w.name ?? dev), dev });
-								}
-							}
-						}
-					}
-				} catch (e) {}
+			const weighted = weighted_paths();
+			const state = cap_state(u, weighted);
+			const candidates = weighted && length(weighted.candidates)
+				? weighted.candidates : [{ name: 'default', dev: '' }];
+			const eligible = state.lines;
+			const identity_ok = !weighted || (weighted.eligible > 0 && weighted.paths === eligible);
+			const deadline = time() + 15;
+			let result = null;
+			for (let source in urls) {
+				if (time() + 5 > deadline) break;
+				const transfers = sample_transfers(source, candidates);
+				if (!length(transfers)) continue;
+				result = speed_verdict(transfers, eligible, length(candidates), identity_ok);
+				result.source = source.name;
+				// Preserve a partial HTTP result for diagnosis. Only try the
+				// next mirror when the current one is unreachable.
+				if (length(filter(transfers, (r) => r.http_code == 200 || r.http_code == 206))) break;
 			}
-
-			if (eligible >= 2) {
-				if (!length(mwan_wans)) return { ok: false, eligible, attempted, succeeded: 0, error: '无可用测速接口' };
-				for (let cand in urls) {
-					let sh_cmd = 'TMPD=$(mktemp -d /tmp/cq_st.XXXXXX) || exit 1; ';
-					for (let i = 0; i < length(mwan_wans); i++) {
-						const dev = mwan_wans[i].dev;
-						sh_cmd += `(${download_command(cand, dev)} || true) > "$TMPD/${i}" & `;
-					}
-					sh_cmd += 'wait; ';
-					for (let i = 0; i < length(mwan_wans); i++) {
-						sh_cmd += `printf '%d ' ${i}; [ -s "$TMPD/${i}" ] && cat "$TMPD/${i}" || echo '000 0 0 0'; `;
-					}
-					sh_cmd += 'rm -rf "$TMPD"';
-
-					const p = popen(sh_cmd, 'r');
-					if (!p) continue;
-					attempted = length(mwan_wans);
-					const out = trim(p.read('all') || '');
-					p.close();
-
-					const wan_results = [];
-					const seen = {};
-					let ok_cnt = 0;
-					let sum_mbps = 0.0;
-					let sum_bytes = 0;
-					let min_conn = 99999.0;
-
-					for (let line in split(out, '\n')) {
-						const parts = split(trim(line), /\s+/);
-						if (length(parts) < 5) continue;
-						const idx = int(parts[0]);
-						if (idx < 0 || idx >= length(mwan_wans) || seen[idx]) continue;
-						seen[idx] = true;
-						const code = int(parts[1]);
-						const spd_bps = +parts[2];
-						const conn_ms = (+parts[3]) * 1000.0;
-						const bytes = +parts[4];
-						const ok = ((code == 200 || code == 206) && spd_bps > 10000 && bytes >= 65536);
-						const mbps = ok ? ((spd_bps * 8.0) / 1000000.0) : 0.0;
-						if (ok) {
-							ok_cnt++;
-							sum_mbps += mbps;
-							sum_bytes += int(bytes);
-							if (conn_ms > 0 && conn_ms < min_conn) min_conn = conn_ms;
-						}
-						push(wan_results, {
-							name: mwan_wans[idx].name,
-							dev: mwan_wans[idx].dev,
-							ok,
-							dl_mbps: +(sprintf('%.2f', mbps)),
-							connect_ms: +(sprintf('%.1f', conn_ms))
-						});
-					}
-
-					if (ok_cnt >= 1 && sum_mbps > 0.1) {
-						const per_wan_mbps = sum_mbps / ok_cnt;
-						const complete = attempted == eligible && ok_cnt == eligible;
-						const rec_per_dl = complete ? max(5, int(per_wan_mbps * 0.92 + 0.5)) : null;
-						const rec_agg_dl = complete ? max(5, int(sum_mbps * 0.92 + 0.5)) : null;
-						return {
-							ok: true,
-							mwan_multi: true,
-							mwan_mode, eligible, attempted, succeeded: ok_cnt, complete,
-							healthy_wans: eligible,
-							ok_wans: ok_cnt,
-							wans: wan_results,
-							source: cand.name,
-							dl_mbps: +(sprintf('%.2f', sum_mbps)),
-							per_wan_dl_mbps: +(sprintf('%.2f', per_wan_mbps)),
-							connect_ms: +(sprintf('%.1f', min_conn < 99999.0 ? min_conn : 0.0)),
-							bytes: sum_bytes,
-							rec_dl_mbps: rec_per_dl,
-							rec_ul_mbps: cur_ul,
-							rec_per_wan_dl_mbps: rec_per_dl,
-							rec_per_wan_ul_mbps: cur_ul,
-							rec_agg_dl_mbps: rec_agg_dl,
-							rec_agg_ul_mbps: cur_ul,
-							existing_dl_cap: cur_dl, existing_ul_cap: cur_ul, autorate,
-							existing_mwan_sync: cur_mwan_sync
-						};
-					}
-				}
-				return { ok: false, eligible, attempted, succeeded: 0, error: '多线测速源均不可达（请确认各出口外网连通或填写内网测速 URL）' };
+			if (!result) return { ok: false, complete: false, diagnostic_only: true, error: '测速失败' };
+			result.mwan_multi = eligible > 1;
+			result.mwan_mode = weighted ? 'weighted' : '';
+			result.cap_state = state;
+			result.existing_dl_cap = +(u.get('campusqos', 'main', 'dl_mbps') ?? 0);
+			result.existing_ul_cap = +state.ul;
+			result.existing_mwan_sync = state.sync == 1;
+			result.autorate = state.autorate == 1;
+			if (!result.diagnostic_only) {
+				result.rec_ul_mbps = +state.ul;
+				result.rec_per_wan_ul_mbps = +state.ul;
+				result.rec_agg_ul_mbps = +state.ul;
 			}
-
-			for (let cand in urls) {
-				const p = popen(download_command(cand, null), 'r');
-				if (!p) continue;
-				attempted = 1;
-				const out = trim(p.read('all') || '');
-				p.close();
-				const parts = split(out, /\s+/);
-				if (length(parts) < 4) continue;
-				const code = int(parts[0]);
-				const spd_bps = +parts[1];
-				const conn_ms = (+parts[2]) * 1000.0;
-				const bytes = +parts[3];
-				if ((code == 200 || code == 206) && spd_bps > 10000 && bytes >= 65536) {
-					const dl_mbps = (spd_bps * 8.0) / 1000000.0;
-					const rec_dl = max(5, int(dl_mbps * 0.92 + 0.5));
-
-					return {
-						ok: true,
-						mwan_multi: false, eligible: 1, attempted: 1, succeeded: 1, complete: true,
-						source: cand.name,
-						dl_mbps: +(sprintf('%.2f', dl_mbps)),
-						connect_ms: +(sprintf('%.1f', conn_ms)),
-						bytes: int(bytes),
-						rec_dl_mbps: rec_dl,
-						rec_ul_mbps: cur_ul,
-						existing_dl_cap: cur_dl, existing_ul_cap: cur_ul, autorate,
-						existing_mwan_sync: cur_mwan_sync
-					};
-				}
-			}
-			return { ok: false, eligible: 1, attempted, succeeded: 0, error: '测速源均不可达（请确认外网连通或填写内网测速 URL）' };
+			return result;
 		}
 	},
 
@@ -432,7 +538,7 @@ const methods = {
 			const u = cursor();
 			if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
 			const error = policy_error(u);
-			return error ? { ok: false, error } : { ok: reload_service() };
+			return error ? { ok: false, error } : { ok: reload_service(u), policy_generation: accepted_policy()?.policy_generation };
 		}
 	}
 };
