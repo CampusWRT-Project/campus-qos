@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
-// In-process rpcd ucode backend for CampusQoS (zero-fork tmpfs telemetry + 5ms BPF hot-reload).
+// In-process rpcd ucode backend for CampusQoS (zero-fork tmpfs telemetry + BPF hot-reload).
 
 'use strict';
 
 import { readfile, popen } from 'fs';
 import { cursor } from 'uci';
+import { addrinfo, SOCK_STREAM } from 'socket';
 
 function read_lease_map() {
 	const m = {};
@@ -27,29 +28,73 @@ function parse_finite_num(raw, min_v, max_v) {
 	return v;
 }
 
-function is_safe_speedtest_url(u) {
-	const m = match(u, /^https?:\/\/(\[[0-9A-Fa-f:]+\]|[^\/:@]+)(:[0-9]{1,5})?(\/[A-Za-z0-9._:\/?&=+%-]*)?$/);
-	if (!m) return false;
-	const host = lc(m[1]);
-	if (host == 'localhost' || host == '0.0.0.0' || host == '[::]' || host == '[::1]')
-		return false;
-	if (match(host, /^(127|0)\./) || match(host, /^169\.254\./))
-		return false;
-	if (match(host, /^\[?fe80:/i) || match(host, /^\[?::1\]?$/) || match(host, /^\[?::ffff:(127|0)\./i) || match(host, /^\[?::ffff:169\.254\./i))
-		return false;
-	return true;
+// Campus mirrors may be private. Exclude unspecified, loopback, multicast,
+// IPv4-mapped and link-local addresses, including their alternate spellings.
+function allowed_address(ip) {
+	const bytes = iptoarr(ip);
+	if (length(bytes) == 4)
+		return bytes[0] > 0 && bytes[0] != 127 && bytes[0] < 224 &&
+			!(bytes[0] == 169 && bytes[1] == 254);
+	return length(bytes) == 16 && (bytes[0] != 0 || bytes[1] != 0) &&
+		bytes[0] != 255 && !(bytes[0] == 254 && (bytes[1] & 192) == 128);
+}
+
+// Keep untrusted characters out of popen, resolve once, then pin curl to the
+// checked address. Never follow a redirect supplied by a custom mirror.
+function custom_source(url) {
+	if (length(url) > 228) return null;
+	const m = match(url, /^(https?):\/\/(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9][A-Za-z0-9.-]*)(:([0-9]{1,5}))?(\/[A-Za-z0-9._:\/?&=+%-]*)?$/);
+	if (!m || m[0] !== url) return null;
+	const port = m[4] ? +m[4] : (m[1] == 'https' ? 443 : 80);
+	if (port < 1 || port > 65535) return null;
+	const host = lc(m[2]);
+	const source = { name: '自定义测速源', url, resolve: '' };
+	if (substr(host, 0, 1) == '[')
+		return allowed_address(substr(host, 1, length(host) - 2)) ? source : null;
+	if (match(host, /^[0-9.]+$/))
+		return allowed_address(host) ? source : null;
+	if (match(host, /(^|\.)localhost\.?$/) || match(host, /(^|\.)0x[0-9a-f]+(\.|$)/))
+		return null;
+	for (let result in (addrinfo(host, null, { socktype: SOCK_STREAM }) ?? [])) {
+		const ip = result.addr?.address;
+		if (!ip || !allowed_address(ip)) continue;
+		const addr = index(ip, ':') >= 0 ? '[' + ip + ']' : ip;
+		source.resolve = host + ':' + port + ':' + addr;
+		return source;
+	}
+	return null;
+}
+
+function download_command(source, dev) {
+	let cmd = "curl -q -gsS --noproxy '*' --proto '=http,https' --connect-timeout 2 --max-time 4";
+	if (source.resolve == null)
+		cmd += " -L --proto-redir '=https' --max-redirs 2";
+	else if (source.resolve)
+		cmd += " --resolve '" + source.resolve + "'";
+	if (dev) cmd += " --interface '" + dev + "'";
+	return cmd + " -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}\\n' -- '" + source.url + "' 2>/dev/null";
+}
+
+function reload_service() {
+	return system(['/etc/init.d/campusqos', 'reload']) === 0;
+}
+
+function save_options(u, sid, options) {
+	if (!sid) return false;
+	for (let key, value in options)
+		if (!u.set('campusqos', sid, key, value)) return false;
+	return u.commit('campusqos');
 }
 
 const methods = {
 	stats: {
 		call: function() {
-			const raw = readfile('/tmp/campus-qos/qos_stats.json');
+			const raw = readfile('/tmp/campus-qos/qos_stats.json', 1048576);
 			let data = null;
 			if (raw) {
 				try { data = json(raw); } catch (e) {}
 			}
-			const leases = read_lease_map();
-			if (!data) {
+			if (type(data) != 'object' || type(data.clients) != 'array') {
 				return {
 					running: false,
 					ts: time(),
@@ -57,6 +102,7 @@ const methods = {
 					clients: []
 				};
 			}
+			const leases = read_lease_map();
 			const age = time() - (data.ts ?? 0);
 			data.running = (age >= -5 && age < 10);
 			for (let c in (data.clients ?? [])) {
@@ -80,26 +126,24 @@ const methods = {
 				return { ok: false, error: 'invalid ip' };
 			const dl = parse_finite_num(req.args?.dl_kbps ?? 0, 0, 10000000);
 			const ul = parse_finite_num(req.args?.ul_kbps ?? 0, 0, 10000000);
-			if (dl === null || ul === null)
+			if (dl === null || ul === null || dl != int(dl) || ul != int(ul))
 				return { ok: false, error: 'invalid rate range (0..10000000 KB/s)' };
-			let prio = req.args?.priority ?? 'normal';
-			if (prio != 'gaming' && prio != 'bulk') prio = 'normal';
+			const prio = req.args?.priority ?? 'normal';
+			if (prio != 'normal' && prio != 'gaming' && prio != 'bulk')
+				return { ok: false, error: 'invalid priority' };
 
 			const u = cursor();
-			u.load('campusqos');
+			if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
 			let sid = null;
 			u.foreach('campusqos', 'client', (s) => {
 				if (s.ip == ip) sid = s['.name'];
 			});
 			if (!sid)
 				sid = u.add('campusqos', 'client');
-			u.set('campusqos', sid, 'enabled', '1');
-			u.set('campusqos', sid, 'ip', ip);
-			u.set('campusqos', sid, 'dl_kbps', '' + (dl > 0 ? int(dl) : 0));
-			u.set('campusqos', sid, 'ul_kbps', '' + (ul > 0 ? int(ul) : 0));
-			u.set('campusqos', sid, 'priority', prio);
-			u.commit('campusqos');
-			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
+			if (!save_options(u, sid, {
+				enabled: '1', ip, dl_kbps: '' + int(dl), ul_kbps: '' + int(ul), priority: prio
+			})) return { ok: false, error: 'cannot save client' };
+			if (!reload_service()) return { ok: false, error: 'saved but reload failed' };
 			return { ok: true, ip, dl_kbps: int(dl), ul_kbps: int(ul), priority: prio };
 		}
 	},
@@ -118,17 +162,18 @@ const methods = {
 				return { ok: false, error: 'invalid bandwidth range (0..10000 Mbps)' };
 			const dl_s = sprintf('%.1f', dl);
 			const ul_s = sprintf('%.1f', ul);
+			const ms = req.args?.mwan_sync ?? -1;
+			const mf = req.args?.mwan_flow_cap ?? -1;
+			for (let flag in [ms, mf])
+				if (flag !== -1 && flag !== 0 && flag !== 1)
+					return { ok: false, error: 'invalid MWAN flag' };
 			const u = cursor();
-			u.load('campusqos');
-			u.set('campusqos', 'main', 'enabled', '1');
-			u.set('campusqos', 'main', 'dl_mbps', dl_s);
-			u.set('campusqos', 'main', 'ul_mbps', ul_s);
-			const ms = int(req.args?.mwan_sync ?? -1);
-			const mf = int(req.args?.mwan_flow_cap ?? -1);
-			if (ms == 0 || ms == 1) u.set('campusqos', 'main', 'mwan_sync', '' + ms);
-			if (mf == 0 || mf == 1) u.set('campusqos', 'main', 'mwan_flow_cap', '' + mf);
-			u.commit('campusqos');
-			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
+			if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
+			const options = { enabled: '1', dl_mbps: dl_s, ul_mbps: ul_s };
+			if (ms != -1) options.mwan_sync = '' + ms;
+			if (mf != -1) options.mwan_flow_cap = '' + mf;
+			if (!save_options(u, 'main', options)) return { ok: false, error: 'cannot save caps' };
+			if (!reload_service()) return { ok: false, error: 'saved but reload failed' };
 			const out = { ok: true, dl_mbps: +dl_s, ul_mbps: +ul_s };
 			if (ms == 0 || ms == 1) out.mwan_sync = (ms == 1);
 			if (mf == 0 || mf == 1) out.mwan_flow_cap = (mf == 1);
@@ -143,15 +188,17 @@ const methods = {
 		call: function(req) {
 			const custom = trim('' + (req.args?.url ?? ''));
 			const urls = [];
-			if (custom != '' && length(custom) <= 228 && is_safe_speedtest_url(custom)) {
-				push(urls, { name: '自定义测速源', url: custom });
+			if (custom != '') {
+				const source = custom_source(custom);
+				if (!source) return { ok: false, error: 'invalid or unreachable speedtest URL' };
+				push(urls, source);
 			}
 			push(urls, { name: 'Cloudflare Edge', url: 'https://speed.cloudflare.com/__down?bytes=25000000' });
 			push(urls, { name: '阿里云镜像', url: 'https://mirrors.aliyun.com/ubuntu/ls-lR.gz' });
 			push(urls, { name: '腾讯云镜像', url: 'https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz' });
 
 			const u = cursor();
-			u.load('campusqos');
+			if (!u || !u.load('campusqos')) return { ok: false, error: 'cannot load configuration' };
 			const cur_dl = +(u.get('campusqos', 'main', 'dl_mbps') || '0');
 			const cur_ul = +(u.get('campusqos', 'main', 'ul_mbps') || '0');
 			const cur_mwan_sync = (u.get('campusqos', 'main', 'mwan_sync') == '1');
@@ -159,7 +206,7 @@ const methods = {
 			// Detect active CampusMWAN weighted multi-WAN for true parallel multi-line speedtest
 			let mwan_wans = [];
 			let mwan_mode = '';
-			const mw_raw = readfile('/tmp/campus-mwan/mwan_stats.json');
+			const mw_raw = readfile('/tmp/campus-mwan/mwan_stats.json', 1048576);
 			if (mw_raw) {
 				try {
 					const mw = json(mw_raw);
@@ -170,7 +217,7 @@ const methods = {
 						if (mwan_mode == 'weighted') {
 							for (let w in (mw.wans ?? [])) {
 								const dev = '' + (w?.dev ?? '');
-								if (w?.enabled === true && w?.up === true && match(dev, /^[A-Za-z0-9._-]{1,32}$/)) {
+								if (w?.enabled === true && w?.up === true && match(dev, /^[A-Za-z0-9_][A-Za-z0-9._@-]{0,14}$/)) {
 									push(mwan_wans, { name: '' + (w.name ?? dev), dev });
 									if (length(mwan_wans) >= 8) break;
 								}
@@ -182,11 +229,10 @@ const methods = {
 
 			if (length(mwan_wans) >= 2) {
 				for (let cand in urls) {
-					const sq_url = replace(cand.url, "'", "'\\''");
-					let sh_cmd = 'TMPD=$(mktemp -d /tmp/cq_st.XXXXXX); ';
+					let sh_cmd = 'TMPD=$(mktemp -d /tmp/cq_st.XXXXXX) || exit 1; ';
 					for (let i = 0; i < length(mwan_wans); i++) {
 						const dev = mwan_wans[i].dev;
-						sh_cmd += `(curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 --interface '${dev}' -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}\\n' -- '${sq_url}' 2>/dev/null || true) > "$TMPD/${i}" & `;
+						sh_cmd += `(${download_command(cand, dev)} || true) > "$TMPD/${i}" & `;
 					}
 					sh_cmd += 'wait; ';
 					for (let i = 0; i < length(mwan_wans); i++) {
@@ -264,8 +310,7 @@ const methods = {
 			}
 
 			for (let cand in urls) {
-				const sq_url = replace(cand.url, "'", "'\\''");
-				const p = popen(`curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-redirs 2 --connect-timeout 2 --max-time 4 -r 0-26214399 -o /dev/null -w '%{http_code} %{speed_download} %{time_connect} %{size_download}\\n' -- '${sq_url}' 2>/dev/null || true`, 'r');
+				const p = popen(download_command(cand, null), 'r');
 				if (!p) continue;
 				const out = trim(p.read('all') || '');
 				p.close();
@@ -299,8 +344,7 @@ const methods = {
 
 	reload: {
 		call: function() {
-			system('/etc/init.d/campusqos reload >/dev/null 2>&1');
-			return { ok: true };
+			return { ok: reload_service() };
 		}
 	}
 };

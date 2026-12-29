@@ -1,34 +1,52 @@
 # campus-qos
 
-**Rust + Aya eBPF clsact (SchedClassifier) QoS & Gaming Accelerator** for OpenWrt / Linux 6.18+ routers (per-packet classifier; see benchmarks).
+CampusQoS runs a Rust daemon and two Aya eBPF traffic classifiers on OpenWrt.
+The classifiers meter downloads on LAN egress and uploads on LAN ingress, before NAT.
+Aya 0.13.1 selects TCX on Linux 6.6 and newer and falls back to netlink and clsact on older kernels.
+The classifiers let other programs on the bridge run, including [`CampusWRT-Project/ua2f-rs`](https://github.com/CampusWRT-Project/ua2f-rs).
 
-## Highlights
+## Configuration
 
-- **Pre-NAT Dual-Direction `br-lan` clsact (SchedClassifier) Attachment**:
-  - `qos_lan_egress` (Router → LAN): exact per-IP download shaping + live RX telemetry.
-  - `qos_lan_ingress` (LAN → Router): exact per-IP upload shaping + live TX telemetry.
-  - Works identically across Single-WAN, Dual-WAN (`dual_split`), PPPoE, NetKeeper, and Wi-Fi WISP with zero `IFB` virtual interface bounce.
-- **Zero-Config P0 Gaming Fast-Lane + Dynamic Headroom Reservation**:
-  - Automatically classifies competitive gaming/voice packets (Valorant, Deadlock/Valve SDR `27000-27200`, Riot `5000-5500`/`7000-9000`, Vivox, DNS, ICMP, pure TCP ACKs, and VIP Gaming IPs) as P0 zero-delay traffic.
-  - Whenever gaming traffic is active (3 s hold window), bulk elephant downloads are dynamically trimmed by `game_reserve_pct` (default `15%`) to keep Bufferbloat near zero, then smoothly restored to 100% once gaming stops.
-- **100% CampusGuard Anti-Detection Coexistence**:
-  - Never mutates wire DSCP (`CS0`), TTL (`128/64`), or IPID (`0`).
-  - Coexists directly on `br-lan` `clsact` alongside [`CampusWRT-Project/ua2f-rs`](https://github.com/CampusWRT-Project/ua2f-rs).
-- **5 ms Zero-Downtime BPF Map Hot-Reload (`SIGHUP`) & Live tmpfs Telemetry**:
-  - Change per-IP bandwidth caps or VIP gaming priority live in LuCI without restarting firewall or dropping active matches.
-  - Exports per-device live RX/TX Mbps, game PPS, and EDT drops to `/tmp/campus-qos/qos_stats.json` (zero flash wear).
+Edit `/etc/config/campusqos` or use the CampusQoS page in LuCI.
+The default LAN device is `br-lan`.
+Global rates use Mbps, per-client rates use decimal KB/s, and zero means unlimited.
+With AutoRate off, a zero cap in both directions leaves global shaping disabled.
 
-## Build
+* P0 traffic, including pure TCP acknowledgements and configured game ports,
+  bypasses the global cap.
+  Per-client caps still apply except to pure TCP acknowledgements.
+* A CPU must observe at least 20 qualifying packets in one second to activate
+  the three-second gaming window.
+  The default bandwidth reserve is 15%.
+* In weighted CampusMWAN mode, enter per-line rates.
+  AutoRate takes precedence over MWAN scaling when enabled.
+* On supported Qualcomm devices, the NSS backend shapes WAN uploads.
+  Offloaded traffic contributes to aggregate statistics, but per-client
+  counters can miss packets that bypass the LAN classifier.
 
-```bash
-# Unit tests
-cargo test --workspace
+Reload the policy with `/etc/init.d/campusqos reload`.
+A device change requires a restart.
+For other changes the service sends SIGHUP, which the daemon checks every 250 ms.
+Check `logread -e qos-core` for apply failures and `/tmp/campus-qos/qos_stats.json` for current telemetry.
 
-# Compile Aya eBPF ELF
-cargo run -p xtask -- build-ebpf --release
+## Build on Linux
 
-# Compile static userspace daemon
-cargo build -p qos-core --release
+Use stable Rust for the workspace.
+The eBPF build also requires the pinned nightly, Rust sources and `bpf-linker` 0.13.0 on PATH.
+The release task replaces `openwrt/campus-qos/files/qos-ebpf` with the new object.
+
+```sh
+cargo +stable test --workspace --locked
+rustup toolchain install nightly-2025-12-01 --component rust-src
+cargo +stable run --locked -p xtask -- build-ebpf --release
+```
+
+To build a static x86-64 daemon, install the musl toolchain and run the following commands.
+
+```sh
+rustup target add x86_64-unknown-linux-musl --toolchain stable
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+  cargo +stable build --locked -p qos-core --release --target x86_64-unknown-linux-musl
 ```
 
 ## License

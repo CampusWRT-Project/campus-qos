@@ -143,16 +143,28 @@ pub struct GlobalState {
 }
 
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with six u32 fields followed by three aligned u64 fields.
+// No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with four contiguous u64 timestamps.
+// No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for GlobalClock {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with one u64 timestamp.
+// No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for FlowClock {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with two u64 rates followed by two u32 fields.
+// No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for ClientPolicy {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with thirteen contiguous u64 counters and timestamps.
+// No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for ClientState {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with only contiguous u64 counters and timestamps.
+// No padding or invalid integer bit patterns can cross the map boundary.
 unsafe impl aya::Pod for GlobalState {}
 
 /// Packs `(proto, port)` into a BPF `CUSTOM_PORTS` map key.
@@ -176,17 +188,17 @@ pub fn pkt_time_ns(pkt_len: u64, rate_bps: u64) -> u64 {
 #[inline(always)]
 pub fn is_realtime_game_port(proto: u8, port: u16) -> bool {
     if proto == 17 {
-        (port >= 5000 && port <= 5500)
-            || (port >= 7000 && port <= 9000)
-            || (port >= 10000 && port <= 10100)
-            || (port >= 17000 && port <= 18000)
-            || (port >= 20000 && port <= 22100)
-            || (port >= 27000 && port <= 27200)
+        (5000..=5500).contains(&port)
+            || (7000..=9000).contains(&port)
+            || (10000..=10100).contains(&port)
+            || (17000..=18000).contains(&port)
+            || (20000..=22100).contains(&port)
+            || (27000..=27200).contains(&port)
     } else if proto == 6 {
         port == 2099
             || port == 5222
             || port == 5223
-            || (port >= 8393 && port <= 8400)
+            || (8393..=8400).contains(&port)
             || port == 10012
             || port == 14000
     } else {
@@ -197,7 +209,7 @@ pub fn is_realtime_game_port(proto: u8, port: u16) -> bool {
 /// Checks if a UDP or TCP port belongs to common competitive gaming / voice / DNS fast-lane traffic.
 #[inline(always)]
 pub fn is_gaming_port(proto: u8, port: u16) -> bool {
-    if proto == 17 && (port == 53 || (port >= 3478 && port <= 3479)) {
+    if proto == 17 && (port == 53 || (3478..=3479).contains(&port)) {
         return true;
     }
     is_realtime_game_port(proto, port)
@@ -258,6 +270,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn map_value_sizes_match_abi_v2() {
+        use core::mem::size_of;
+        assert_eq!(size_of::<GlobalConfig>(), 48);
+        assert_eq!(size_of::<GlobalClock>(), 32);
+        assert_eq!(size_of::<FlowClock>(), 8);
+        assert_eq!(size_of::<ClientPolicy>(), 24);
+        assert_eq!(size_of::<ClientState>(), 104);
+        assert_eq!(size_of::<GlobalState>(), 304);
+    }
+
+    #[test]
     fn pkt_time_ns_math_is_accurate() {
         assert_eq!(pkt_time_ns(1500, 10_000_000), 150_000);
         assert_eq!(pkt_time_ns(1500, 0), 0);
@@ -290,7 +313,10 @@ mod tests {
         if record_game_pps_window(&mut win_sec, &mut pps, base_ns) {
             last_game_ns = base_ns;
         }
-        assert_eq!(last_game_ns, 0, "single UDP 7500 packet must not set game_active");
+        assert_eq!(
+            last_game_ns, 0,
+            "single UDP 7500 packet must not set game_active"
+        );
 
         // 25 consecutive UDP dport 7500 packets within 1 second: must set game_active.
         win_sec = 0;
@@ -304,7 +330,8 @@ mod tests {
             }
         }
         assert!(
-            last_game_ns > 0 && (base_ns + 500_000_000).saturating_sub(last_game_ns) < GAME_ACTIVE_WINDOW_NS,
+            last_game_ns > 0
+                && (base_ns + 500_000_000).saturating_sub(last_game_ns) < GAME_ACTIVE_WINDOW_NS,
             "25 consecutive UDP 7500 packets must set game_active"
         );
     }

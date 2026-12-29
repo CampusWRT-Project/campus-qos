@@ -29,6 +29,8 @@ jobs:
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Install nightly Rust toolchain for eBPF
         uses: dtolnay/rust-toolchain@master
@@ -44,8 +46,17 @@ jobs:
             qos-ebpf
           shared-key: campus-qos-${{ env.EBPF_TOOLCHAIN }}
 
+      - name: Check workspace and OpenWrt files
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+          dash -n openwrt/campus-qos/files/campusqos.init
+          while IFS= read -r -d '' file; do
+            python3 -m json.tool "$file" >/dev/null
+          done < <(find openwrt/luci-app-campus-qos -name '*.json' -print0)
+
       - name: Run workspace unit tests
-        run: cargo test --workspace --locked
+        run: cargo +stable test --workspace --locked
 
       - name: Install prebuilt bpf-linker (${{ env.BPF_LINKER_VERSION }})
         run: |
@@ -66,7 +77,7 @@ jobs:
           else
             COMMITTED_SHA=""
           fi
-          cargo run -p xtask -- build-ebpf --release
+          cargo +stable run --locked -p xtask -- build-ebpf --release
           file qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
           ls -lh qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf
           BUILT_SHA="$(sha256sum qos-ebpf/target/bpfel-unknown-none/release/qos-ebpf | awk '{print $1}')"
@@ -135,7 +146,11 @@ jobs:
           mkdir -p "${PKG_DIR}/openwrt"
           cp "target/${{ matrix.target }}/release/qos-core" "${PKG_DIR}/qos-core"
           cp "dist-ebpf/qos-ebpf" "${PKG_DIR}/qos-ebpf"
-          cp -r openwrt/* "${PKG_DIR}/openwrt/"
+          cp -r openwrt/* "$PKG_DIR/openwrt/"
+          cp dist-ebpf/qos-ebpf "$PKG_DIR/openwrt/campus-qos/files/qos-ebpf"
+          # Keep package sources separate from the prebuilt qos-core executable.
+          mkdir "$PKG_DIR/src"
+          cp -r Cargo.toml Cargo.lock qos-core qos-common xtask "$PKG_DIR/src/"
           tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
           ls -lh "${PKG_DIR}.tar.gz"
 

@@ -17,9 +17,12 @@ pub struct QosEbpfEngine {
 }
 
 impl QosEbpfEngine {
-    pub fn load_and_attach(obj_path: &Path, iface: &str, policy: &LoadedPolicy) -> Result<Self, String> {
-        // Attaches SchedClassifier programs via the clsact qdisc (TcAttachType::Ingress/Egress),
-        // rather than direct TCX links, so multiple TC classifiers coexist cleanly on br-lan.
+    pub fn load_and_attach(
+        obj_path: &Path,
+        iface: &str,
+        policy: &LoadedPolicy,
+    ) -> Result<Self, String> {
+        // Aya selects TCX on recent kernels and netlink clsact on older kernels.
         let bytes = fs::read(obj_path)
             .map_err(|e| format!("failed to read eBPF object {}: {e}", obj_path.display()))?;
         let mut loader = EbpfLoader::new();
@@ -31,7 +34,11 @@ impl QosEbpfEngine {
         drop(bytes);
 
         // Ensure clsact qdisc exists on br-lan (idempotent; coexists cleanly with uarf-ebpf).
-        let _ = tc::qdisc_add_clsact(iface);
+        if let Err(e) = tc::qdisc_add_clsact(iface) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                eprintln!("[qos-core] clsact setup on {iface}: {e}, trying TC attachment");
+            }
+        }
 
         // Attach egress (router -> LAN download shaping + stats)
         {
@@ -43,7 +50,7 @@ impl QosEbpfEngine {
             prog.load()
                 .map_err(|e| format!("verifier rejected qos_lan_egress: {e}"))?;
             prog.attach(iface, TcAttachType::Egress)
-                .map_err(|e| format!("attach clsact egress on {iface} failed: {e}"))?;
+                .map_err(|e| format!("attach TC egress on {iface} failed: {e}"))?;
         }
 
         // Attach ingress (LAN -> router upload shaping + gaming fast-lane + stats)
@@ -56,7 +63,7 @@ impl QosEbpfEngine {
             prog.load()
                 .map_err(|e| format!("verifier rejected qos_lan_ingress: {e}"))?;
             prog.attach(iface, TcAttachType::Ingress)
-                .map_err(|e| format!("attach clsact ingress on {iface} failed: {e}"))?;
+                .map_err(|e| format!("attach TC ingress on {iface} failed: {e}"))?;
         }
 
         let mut engine = Self {
@@ -69,19 +76,8 @@ impl QosEbpfEngine {
         Ok(engine)
     }
 
-    /// Hot-updates GLOBAL_CFG and CLIENT_POLICY in kernel BPF maps with zero packet drops.
+    /// Track each successful key change so a failed reload can be rolled back.
     pub fn apply_policy(&mut self, policy: &LoadedPolicy) -> Result<(), String> {
-        {
-            let mut gmap: Array<_, GlobalConfig> = self
-                .bpf
-                .map_mut("GLOBAL_CFG")
-                .ok_or_else(|| "GLOBAL_CFG map missing".to_string())?
-                .try_into()
-                .map_err(|e| format!("GLOBAL_CFG cast failed: {e}"))?;
-            gmap.set(0, policy.global, 0)
-                .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))?;
-        }
-
         {
             let mut cmap: BpfHashMap<_, u32, ClientPolicy> = self
                 .bpf
@@ -90,44 +86,50 @@ impl QosEbpfEngine {
                 .try_into()
                 .map_err(|e| format!("CLIENT_POLICY cast failed: {e}"))?;
 
-            let new_keys: HashSet<u32> = policy.clients.keys().copied().collect();
-            for stale in self.active_policy_keys.difference(&new_keys) {
-                let _ = cmap.remove(stale);
+            for stale in self.active_policy_keys.clone() {
+                if !policy.clients.contains_key(&stale) {
+                    cmap.remove(&stale)
+                        .map_err(|e| format!("CLIENT_POLICY remove failed: {e}"))?;
+                    self.active_policy_keys.remove(&stale);
+                }
             }
-            for (&ip_u32, &pol) in &policy.clients {
-                cmap.insert(ip_u32, pol, 0)
+            for (&ip, &pol) in &policy.clients {
+                cmap.insert(ip, pol, 0)
                     .map_err(|e| format!("CLIENT_POLICY insert failed: {e}"))?;
-            }
-            self.active_policy_keys = new_keys;
-        }
-
-        if let Some(pmap_raw) = self.bpf.map_mut("CUSTOM_PORTS") {
-            if let Ok(mut pmap) = BpfHashMap::<_, u32, u8>::try_from(pmap_raw) {
-                let new_ports = policy.custom_ports.clone();
-                for stale in self.active_port_keys.difference(&new_ports) {
-                    let _ = pmap.remove(stale);
-                }
-                for &k in &new_ports {
-                    let _ = pmap.insert(k, 1u8, 0);
-                }
-                self.active_port_keys = new_ports;
+                self.active_policy_keys.insert(ip);
             }
         }
 
-        // Populate optional OPT_FLAGS so eBPF skips empty CLIENT_POLICY / CUSTOM_PORTS HashMaps
-        if let Some(omap_raw) = self.bpf.map_mut("OPT_FLAGS") {
-            if let Ok(mut omap) = Array::<_, u32>::try_from(omap_raw) {
-                let mut flags = 0u32;
-                if self.active_policy_keys.is_empty() {
-                    flags |= 1 << 0; // OPT_SKIP_CLIENT_POLICY
+        if let Some(raw) = self.bpf.map_mut("CUSTOM_PORTS") {
+            let mut ports = BpfHashMap::<_, u32, u8>::try_from(raw)
+                .map_err(|e| format!("CUSTOM_PORTS cast failed: {e}"))?;
+            for stale in self.active_port_keys.clone() {
+                if !policy.custom_ports.contains(&stale) {
+                    ports
+                        .remove(&stale)
+                        .map_err(|e| format!("CUSTOM_PORTS remove failed: {e}"))?;
+                    self.active_port_keys.remove(&stale);
                 }
-                if self.active_port_keys.is_empty() {
-                    flags |= 1 << 1; // OPT_SKIP_CUSTOM_PORTS
-                }
-                let _ = omap.set(0, flags, 0);
+            }
+            for &key in &policy.custom_ports {
+                ports
+                    .insert(key, 1u8, 0)
+                    .map_err(|e| format!("CUSTOM_PORTS insert failed: {e}"))?;
+                self.active_port_keys.insert(key);
             }
         }
-        Ok(())
+
+        // Older objects lack these optional lookup hints.
+        if let Some(raw) = self.bpf.map_mut("OPT_FLAGS") {
+            let mut flags = Array::<_, u32>::try_from(raw)
+                .map_err(|e| format!("OPT_FLAGS cast failed: {e}"))?;
+            let skip_clients = u32::from(self.active_policy_keys.is_empty());
+            let skip_ports = u32::from(self.active_port_keys.is_empty());
+            flags
+                .set(0, skip_clients | (skip_ports << 1), 0)
+                .map_err(|e| format!("OPT_FLAGS set failed: {e}"))?;
+        }
+        self.update_global_cfg(policy.global)
     }
 
     pub fn update_global_cfg(&mut self, cfg: GlobalConfig) -> Result<(), String> {
@@ -178,16 +180,26 @@ impl QosEbpfEngine {
                         agg.total_rx_pkts = agg.total_rx_pkts.saturating_add(s.total_rx_pkts);
                         agg.total_tx_pkts = agg.total_tx_pkts.saturating_add(s.total_tx_pkts);
                         agg.total_game_pkts = agg.total_game_pkts.saturating_add(s.total_game_pkts);
-                        agg.total_game_bytes = agg.total_game_bytes.saturating_add(s.total_game_bytes);
+                        agg.total_game_bytes =
+                            agg.total_game_bytes.saturating_add(s.total_game_bytes);
                         agg.total_ack_pkts = agg.total_ack_pkts.saturating_add(s.total_ack_pkts);
-                        agg.total_dl_dropped = agg.total_dl_dropped.saturating_add(s.total_dl_dropped);
-                        agg.total_ul_dropped = agg.total_ul_dropped.saturating_add(s.total_ul_dropped);
-                        agg.per_ip_dl_dropped = agg.per_ip_dl_dropped.saturating_add(s.per_ip_dl_dropped);
-                        agg.per_ip_ul_dropped = agg.per_ip_ul_dropped.saturating_add(s.per_ip_ul_dropped);
-                        agg.global_dl_dropped = agg.global_dl_dropped.saturating_add(s.global_dl_dropped);
-                        agg.global_ul_dropped = agg.global_ul_dropped.saturating_add(s.global_ul_dropped);
-                        agg.total_ecn_marked = agg.total_ecn_marked.saturating_add(s.total_ecn_marked);
-                        agg.total_bypassed_local = agg.total_bypassed_local.saturating_add(s.total_bypassed_local);
+                        agg.total_dl_dropped =
+                            agg.total_dl_dropped.saturating_add(s.total_dl_dropped);
+                        agg.total_ul_dropped =
+                            agg.total_ul_dropped.saturating_add(s.total_ul_dropped);
+                        agg.per_ip_dl_dropped =
+                            agg.per_ip_dl_dropped.saturating_add(s.per_ip_dl_dropped);
+                        agg.per_ip_ul_dropped =
+                            agg.per_ip_ul_dropped.saturating_add(s.per_ip_ul_dropped);
+                        agg.global_dl_dropped =
+                            agg.global_dl_dropped.saturating_add(s.global_dl_dropped);
+                        agg.global_ul_dropped =
+                            agg.global_ul_dropped.saturating_add(s.global_ul_dropped);
+                        agg.total_ecn_marked =
+                            agg.total_ecn_marked.saturating_add(s.total_ecn_marked);
+                        agg.total_bypassed_local = agg
+                            .total_bypassed_local
+                            .saturating_add(s.total_bypassed_local);
                         agg.tcp_bytes = agg.tcp_bytes.saturating_add(s.tcp_bytes);
                         agg.tcp_pkts = agg.tcp_pkts.saturating_add(s.tcp_pkts);
                         agg.udp_bytes = agg.udp_bytes.saturating_add(s.udp_bytes);

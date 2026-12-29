@@ -152,8 +152,14 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                             }
                         } else if let Ok(port) = t.parse::<u16>() {
                             if port > 0 {
-                                out.custom_ports.insert(custom_port_key(17, port));
-                                out.custom_ports.insert(custom_port_key(6, port));
+                                let keys = [custom_port_key(17, port), custom_port_key(6, port)];
+                                let needed = keys
+                                    .iter()
+                                    .filter(|k| !out.custom_ports.contains(k))
+                                    .count();
+                                if out.custom_ports.len() + needed <= 256 {
+                                    out.custom_ports.extend(keys);
+                                }
                             }
                         }
                     }
@@ -192,7 +198,12 @@ pub fn parse_policy_str(raw: &str) -> LoadedPolicy {
                     }
                 }
                 "rtt_thresh_ms" => {
-                    out.autorate.rtt_thresh_ms = val.parse::<f64>().unwrap_or(15.0).clamp(5.0, 200.0);
+                    out.autorate.rtt_thresh_ms = val
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(15.0)
+                        .clamp(5.0, 200.0);
                 }
                 "reflectors" => {
                     let ips: Vec<Ipv4Addr> = val
@@ -224,6 +235,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dual_protocol_rule_must_fit_the_map_and_json_requires_finite_thresholds() {
+        let ports = (1..=255)
+            .map(|p| format!("udp:{p}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let policy = parse_policy_str(&format!(
+            "game_ports={ports},300,tcp:400\nrtt_thresh_ms=NaN"
+        ));
+        assert_eq!(policy.custom_ports.len(), 256);
+        assert!(!policy.custom_ports.contains(&custom_port_key(17, 300)));
+        assert!(policy.custom_ports.contains(&custom_port_key(6, 400)));
+        assert_eq!(policy.autorate.rtt_thresh_ms, 15.0);
+    }
+
+    #[test]
     fn parses_global_and_per_client_policy() {
         let txt = "
 # CampusQoS policy
@@ -242,7 +268,10 @@ client 192.168.100.208 20000 5000 bulk
 ";
         let pol = parse_policy_str(txt);
         assert_eq!(pol.global.enabled, 1);
-        assert_eq!(pol.global.lan_ip_be, u32::from(Ipv4Addr::new(192, 168, 100, 1)));
+        assert_eq!(
+            pol.global.lan_ip_be,
+            u32::from(Ipv4Addr::new(192, 168, 100, 1))
+        );
         assert_eq!(pol.global.dl_rate_bps, 62_500_000);
         assert_eq!(pol.global.ul_rate_bps, 12_500_000);
         assert_eq!(pol.global.game_reserve_pct, 20);

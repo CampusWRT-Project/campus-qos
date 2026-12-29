@@ -49,6 +49,12 @@ struct ParsedMwanStats {
     configured_wans: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateSource {
+    Policy,
+    AutoRate,
+}
+
 /// Polls `/tmp/campus-mwan/mwan_stats.json` (zero-dependency tmpfs read) and computes
 /// dynamically scaled aggregate rates (`base * healthy_wans` under `weighted` mode) plus
 /// optional single-line per-flow caps (`FLOW_CAP`) to prevent a single elephant flow from
@@ -57,7 +63,7 @@ pub fn poll_mwan_sync(
     cfg: &MwanSyncConfig,
     base_dl_bps: u64,
     base_ul_bps: u64,
-    autorate_enabled: bool,
+    source: RateSource,
 ) -> MwanSyncSnapshot {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -80,7 +86,7 @@ pub fn poll_mwan_sync(
         now_unix,
         base_dl_bps,
         base_ul_bps,
-        autorate_enabled,
+        source,
     )
 }
 
@@ -90,7 +96,7 @@ pub fn compute_mwan_sync(
     now_unix: u64,
     base_dl_bps: u64,
     base_ul_bps: u64,
-    autorate_enabled: bool,
+    source: RateSource,
 ) -> MwanSyncSnapshot {
     let mut snap = MwanSyncSnapshot {
         sync_enabled: cfg.enabled,
@@ -131,7 +137,7 @@ pub fn compute_mwan_sync(
         1
     };
 
-    if cfg.enabled && !autorate_enabled {
+    if cfg.enabled && source == RateSource::Policy {
         snap.scale_factor = agg_wans;
         snap.scaled_dl_bps = base_dl_bps.saturating_mul(agg_wans as u64);
         snap.scaled_ul_bps = base_ul_bps.saturating_mul(agg_wans as u64);
@@ -147,7 +153,7 @@ pub fn compute_mwan_sync(
 fn parse_mwan_stats_json(raw: &str) -> Option<ParsedMwanStats> {
     // Only inspect header + global object before `"wans":[` so per-WAN `"enabled"` fields
     // never shadow top-level `"enabled"`.
-    let head = raw.split("\"wans\":").next().unwrap_or(raw);
+    let head = raw.split("\"wans\"").next().unwrap_or(raw);
     let ts = extract_json_u64(head, "\"ts\"")?;
     let enabled = extract_json_bool(head, "\"enabled\"").unwrap_or(false);
     let mode_raw = extract_json_str(head, "\"mode\"").unwrap_or("failover");
@@ -157,8 +163,10 @@ fn parse_mwan_stats_json(raw: &str) -> Option<ParsedMwanStats> {
         "failover" => "failover",
         _ => "failover",
     };
-    let healthy_wans = extract_json_u64(head, "\"healthy_wans\"").unwrap_or(0) as u32;
-    let configured_wans = extract_json_u64(head, "\"configured_wans\"").unwrap_or(0) as u32;
+    let healthy_wans =
+        u32::try_from(extract_json_u64(head, "\"healthy_wans\"").unwrap_or(0)).ok()?;
+    let configured_wans =
+        u32::try_from(extract_json_u64(head, "\"configured_wans\"").unwrap_or(0)).ok()?;
 
     Some(ParsedMwanStats {
         ts,
@@ -172,16 +180,12 @@ fn parse_mwan_stats_json(raw: &str) -> Option<ParsedMwanStats> {
 fn find_value_after_key<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     let idx = s.find(key)?;
     let rest = &s[idx + key.len()..];
-    let colon = rest.find(':')?;
-    Some(rest[colon + 1..].trim_start())
+    Some(rest.trim_start().strip_prefix(':')?.trim_start())
 }
 
 fn extract_json_u64(s: &str, key: &str) -> Option<u64> {
     let rest = find_value_after_key(s, key)?;
-    let end = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if end == 0 {
         return None;
     }
@@ -229,7 +233,7 @@ mod tests {
             1700000105,
             base_dl,
             base_ul,
-            false,
+            RateSource::Policy,
         );
         assert!(snap.detected);
         assert_eq!(snap.mode, "weighted");
@@ -239,6 +243,25 @@ mod tests {
         assert_eq!(snap.scaled_ul_bps, base_ul * 3);
         assert_eq!(snap.flow_dl_bps, base_dl);
         assert_eq!(snap.flow_ul_bps, base_ul);
+    }
+
+    #[test]
+    fn autorate_retains_telemetry_without_multiplying_rates() {
+        let cfg = MwanSyncConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let snap = compute_mwan_sync(
+            &cfg,
+            Some(SAMPLE_3WAN_WEIGHTED),
+            1700000101,
+            50,
+            30,
+            RateSource::AutoRate,
+        );
+        assert_eq!(snap.healthy_wans, 3);
+        assert_eq!((snap.scaled_dl_bps, snap.scaled_ul_bps), (50, 30));
+        assert_eq!((snap.flow_dl_bps, snap.flow_ul_bps), (0, 0));
     }
 
     #[test]
@@ -258,7 +281,7 @@ mod tests {
             1700000102,
             base_dl,
             base_ul,
-            false,
+            RateSource::Policy,
         );
         assert!(fo.detected);
         assert_eq!(fo.scale_factor, 1);
@@ -272,7 +295,7 @@ mod tests {
             1700000200,
             base_dl,
             base_ul,
-            false,
+            RateSource::Policy,
         );
         assert!(!stale.detected);
         assert_eq!(stale.scale_factor, 1);
@@ -291,7 +314,7 @@ mod tests {
             1700000105,
             base_dl,
             base_ul,
-            false,
+            RateSource::Policy,
         );
         assert!(off.detected);
         assert_eq!(off.healthy_wans, 3);

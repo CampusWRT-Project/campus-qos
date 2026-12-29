@@ -22,6 +22,10 @@ RSTRIP:=:
 STRIP:=:
 
 QOS_SRC_DIR:=$(abspath $(CURDIR)/../..)
+# Release tarballs place the workspace under src/ next to the daemon.
+ifeq ($(wildcard $(QOS_SRC_DIR)/Cargo.toml),)
+  QOS_SRC_DIR:=$(QOS_SRC_DIR)/src
+endif
 
 include $(INCLUDE_DIR)/package.mk
 include $(RUST_PKG_MK)
@@ -37,16 +41,16 @@ define Package/campus-qos
   SECTION:=net
   CATEGORY:=Network
   SUBMENU:=Routing and Redirection
-  TITLE:=Zero-overhead Rust + Aya eBPF TCX QoS & Gaming Accelerator
+  TITLE:=Rust + Aya eBPF QoS and gaming traffic prioritization
   URL:=https://github.com/CampusWRT-Project/campus-qos
-  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf +tc-tiny +nftables-json
+  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf +tc-tiny +nftables-json +jsonfilter
 endef
 
 define Package/campus-qos/description
-  Zero-overhead Rust + Aya eBPF TCX QoS engine for OpenWrt. Provides lock-free
+  Rust + Aya eBPF QoS engine for OpenWrt. Provides
   EDT virtual-clock shaping on br-lan (pre-NAT), automatic Gaming/Voice/ACK
   fast-lane with dynamic headroom reservation, per-IP rate caps, live tmpfs
-  telemetry, and 100% CampusGuard anti-detection coexistence.
+  telemetry, and optional NSS upload shaping.
 endef
 
 define Package/campus-qos/conffiles

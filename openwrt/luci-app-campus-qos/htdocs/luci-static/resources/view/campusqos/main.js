@@ -5,29 +5,46 @@
 'require ui';
 'require poll';
 
-var callStats = rpc.declare({ object: 'luci.campusqos', method: 'stats', expect: {} });
-var callSetClient = rpc.declare({
+const callStats = rpc.declare({ object: 'luci.campusqos', method: 'stats', expect: {} });
+const callSetClient = rpc.declare({
 	object: 'luci.campusqos',
 	method: 'set_client',
 	params: [ 'ip', 'dl_kbps', 'ul_kbps', 'priority' ],
 	expect: {}
 });
-var callSpeedtest = rpc.declare({
+const callSpeedtest = rpc.declare({
 	object: 'luci.campusqos',
 	method: 'speedtest',
 	params: [ 'url' ],
 	expect: {}
 });
-var callApplyCaps = rpc.declare({
+const callApplyCaps = rpc.declare({
 	object: 'luci.campusqos',
 	method: 'apply_caps',
 	params: [ 'dl_mbps', 'ul_mbps', 'mwan_sync', 'mwan_flow_cap' ],
 	expect: {}
 });
 
+function readRate(input, max, integer = false) {
+  const value = input.valueAsNumber;
+  if (!Number.isFinite(value) || value < 0 || value > max ||
+      (integer && !Number.isInteger(value))) {
+    input.setCustomValidity(integer ? '请输入范围内的非负整数' : '请输入范围内的带宽值');
+    input.reportValidity();
+    input.setCustomValidity('');
+    return null;
+  }
+  return value;
+}
+
+function showWriteError(error) {
+  const message = error && error.error ? error.error : '请检查 RPC 连接';
+  ui.addNotification(null, E('p', {}, document.createTextNode('更新失败：' + message)), 'error');
+}
+
 function fmtRate(bps) {
 	bps = Number(bps) || 0;
-	var mbps = (bps * 8) / 1e6;
+	const mbps = (bps * 8) / 1e6;
 	if (mbps >= 100) return mbps.toFixed(1) + ' Mbps';
 	if (mbps >= 1) return mbps.toFixed(2) + ' Mbps';
 	return ((bps * 8) / 1e3).toFixed(0) + ' Kbps';
@@ -60,38 +77,38 @@ function fmtNum(n) {
 function fmtCap(bps) {
 	bps = Number(bps) || 0;
 	if (bps <= 0) return '不限速';
-	var mb = bps / 1e6;
+	const mb = bps / 1e6;
 	return mb >= 1 ? (mb.toFixed(1) + ' MB/s') : (Math.round(bps / 1e3) + ' KB/s');
 }
 
 function fmtDuration(sec) {
 	sec = Math.max(0, Math.floor(Number(sec) || 0));
-	var h = Math.floor(sec / 3600);
-	var m = Math.floor((sec % 3600) / 60);
-	var s = sec % 60;
+	const h = Math.floor(sec / 3600);
+	const m = Math.floor((sec % 3600) / 60);
+	const s = sec % 60;
 	if (h > 0) return h + 'h ' + m + 'm';
 	if (m > 0) return m + 'm ' + s + 's';
 	return s + 's';
 }
 
 function createSvg(tag, attrs) {
-	var el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+	const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
 	if (attrs) {
-		for (var k in attrs) el.setAttribute(k, attrs[k]);
+		for (const k of Object.keys(attrs)) el.setAttribute(k, attrs[k]);
 	}
 	return el;
 }
 
 function svgLinePts(arr, maxV, w, h, pad) {
-	var n = arr.length;
+	const n = arr.length;
 	if (!n) return '';
-	var uw = w - pad * 2, uh = h - pad * 2;
-	var denom = maxV > 0 ? maxV : 1;
-	var step = n > 1 ? uw / (n - 1) : 0;
-	var pts = new Array(n);
-	for (var i = 0; i < n; i++) {
-		var x = pad + i * step;
-		var y = pad + uh - (Math.min(arr[i], denom) / denom) * uh;
+	const uw = w - pad * 2, uh = h - pad * 2;
+	const denom = maxV > 0 ? maxV : 1;
+	const step = n > 1 ? uw / (n - 1) : 0;
+	const pts = new Array(n);
+	for (let i = 0; i < n; i++) {
+		const x = pad + i * step;
+		const y = pad + uh - (Math.min(arr[i], denom) / denom) * uh;
 		pts[i] = x.toFixed(1) + ',' + y.toFixed(1);
 	}
 	return pts.join(' ');
@@ -99,10 +116,10 @@ function svgLinePts(arr, maxV, w, h, pad) {
 
 function svgAreaPts(linePts, h, pad) {
 	if (!linePts) return '';
-	var parts = linePts.split(' ');
-	var x0 = parts[0].split(',')[0];
-	var x1 = parts[parts.length - 1].split(',')[0];
-	var yBot = (h - pad).toFixed(1);
+	const parts = linePts.split(' ');
+	const x0 = parts[0].split(',')[0];
+	const x1 = parts[parts.length - 1].split(',')[0];
+	const yBot = (h - pad).toFixed(1);
 	return x0 + ',' + yBot + ' ' + linePts + ' ' + x1 + ',' + yBot;
 }
 
@@ -115,7 +132,7 @@ return view.extend({
 	_lastData: null,
 
 	load: function() {
-		var t0 = performance.now();
+		const t0 = performance.now();
 		return callStats().then(function(d) {
 			return { data: d || {}, rtt: performance.now() - t0 };
 		}).catch(function() {
@@ -125,7 +142,7 @@ return view.extend({
 
 	_injectCss: function() {
 		if (document.getElementById('cq-css')) return;
-		var s = document.createElement('style');
+		const s = document.createElement('style');
 		s.id = 'cq-css';
 		s.textContent = [
 			'.cq-wrap{--cq-bd:rgba(128,128,128,.2);--cq-bg:rgba(128,128,128,.045);font-variant-numeric:tabular-nums;}',
@@ -166,20 +183,20 @@ return view.extend({
 	},
 
 	_openSpeedtestModal: function(onDone) {
-		var urlInp = E('input', {
+		const urlInp = E('input', {
 			'type': 'text',
 			'class': 'cbi-input-text',
 			'style': 'width:100%;box-sizing:border-box;',
 			'placeholder': '留空自动使用内置测速源（Cloudflare / 阿里 / 腾讯镜像）'
 		});
-		var statusBox = E('div', { 'style': 'padding:10px 12px;border-radius:8px;border:1px solid rgba(128,128,128,.25);background:rgba(128,128,128,.05);font-size:12.5px;line-height:1.6;' },
-			'点击「开始 6 秒测速」，自动测量当前带宽（检测到 CampusMWAN 加权多线时自动多口并发实测并汇总聚合总速）。');
-		var dlLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐下行上限 (Mbps)');
-		var ulLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐上行上限 (Mbps，可按实测微调)');
-		var dlInp = E('input', { 'type': 'number', 'step': '0.5', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '下行 Mbps' });
-		var ulInp = E('input', { 'type': 'number', 'step': '0.5', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '上行 Mbps' });
-		var lastStRes = null;
-		var mwanSyncCb = E('input', {
+		const statusBox = E('div', { 'style': 'padding:10px 12px;border-radius:8px;border:1px solid rgba(128,128,128,.25);background:rgba(128,128,128,.05);font-size:12.5px;line-height:1.6;' },
+			'点击「开始测速」，自动测量当前带宽（检测到 CampusMWAN 加权多线时自动多口并发实测并汇总聚合总速）。');
+		const dlLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐下行上限 (Mbps)');
+		const ulLbl = E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '推荐上行上限 (Mbps，可按实测微调)');
+		const dlInp = E('input', { 'type': 'number', 'step': '0.1', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '下行 Mbps' });
+		const ulInp = E('input', { 'type': 'number', 'step': '0.1', 'min': '0', 'max': '10000', 'class': 'cbi-input-text', 'placeholder': '上行 Mbps' });
+		let lastStRes = null;
+		const mwanSyncCb = E('input', {
 			'type': 'checkbox',
 			'checked': 'checked',
 			'change': function() {
@@ -197,56 +214,58 @@ return view.extend({
 				}
 			}
 		});
-		var mwanSyncWrap = E('label', { 'style': 'display:none;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid rgba(59,130,246,.32);background:rgba(59,130,246,.08);' }, [
+		const mwanSyncWrap = E('label', { 'style': 'display:none;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid rgba(59,130,246,.32);background:rgba(59,130,246,.08);' }, [
 			mwanSyncCb,
 			E('span', {}, '启用 CampusMWAN 动态联动（填单线带宽，随在线线路数自动伸缩 + 单流防爆保护）')
 		]);
-		var applyBtn = E('button', {
+		const applyBtn = E('button', {
 			'type': 'button',
 			'class': 'cbi-button cbi-button-apply',
 			'disabled': 'disabled',
 			'click': function() {
-				var d = Math.max(0, parseFloat(dlInp.value) || 0);
-				var u = Math.max(0, parseFloat(ulInp.value) || 0);
-				var ms = (lastStRes && lastStRes.mwan_multi) ? (mwanSyncCb.checked ? 1 : 0) : -1;
-				var mf = (ms === 1) ? 1 : -1;
+				const d = readRate(dlInp, 10000);
+				const u = readRate(ulInp, 10000);
+				if (d === null || u === null) return;
+				const ms = (lastStRes && lastStRes.mwan_multi) ? (mwanSyncCb.checked ? 1 : 0) : -1;
+				const mf = (ms === 1) ? 1 : -1;
 				applyBtn.disabled = true;
-				callApplyCaps(d, u, ms, mf).then(function(r) {
+				callApplyCaps(d, u, ms, mf).then((r) => {
+					if (!r || !r.ok) return showWriteError(r);
 					ui.hideModal();
-					var extra = (r && r.mwan_sync) ? '（已开启 MWAN 动态伸缩 + 单流防爆）' : '';
-					ui.addNotification(null, E('p', r && r.ok
-						? ('已写入并 5ms 热生效：下行 ' + r.dl_mbps + ' Mbps / 上行 ' + r.ul_mbps + ' Mbps' + extra)
-						: ('写入失败：' + ((r && r.error) || '未知错误'))), r && r.ok ? 'info' : 'error');
+					const extra = r.mwan_sync ? '（已开启 MWAN 动态伸缩 + 单流防爆）' : '';
+					ui.addNotification(null, E('p', {}, document.createTextNode(
+						'已保存并请求重载：下行 ' + r.dl_mbps + ' Mbps / 上行 ' + r.ul_mbps + ' Mbps' + extra)), 'info');
 					if (onDone) onDone();
-				});
+				}).catch(showWriteError).finally(() => { applyBtn.disabled = false; });
 			}
-		}, '写入并 5ms 热生效');
+		}, '保存并重载');
 
-		var runBtn = E('button', {
+		const runBtn = E('button', {
 			'type': 'button',
 			'class': 'cbi-button cbi-button-positive',
 			'click': function() {
 				runBtn.disabled = true;
-				runBtn.textContent = '正在测速 (~6s)...';
-				statusBox.textContent = '正在并发下载采样测速，请稍候 3–6 秒...';
+				applyBtn.disabled = true;
+				runBtn.textContent = '正在测速...';
+				statusBox.textContent = '正在并发下载采样测速，请稍候...';
 				callSpeedtest(urlInp.value || '').then(function(res) {
 					runBtn.disabled = false;
 					runBtn.textContent = '重新测速';
 					if (res && res.ok) {
 						lastStRes = res;
-						statusBox.innerHTML = '';
+						statusBox.replaceChildren();
 						if (res.mwan_multi) {
 							statusBox.appendChild(E('div', {}, [
-								E('strong', { 'style': 'color:#10b981;' }, '多线并发测速完成 · ' + res.source),
+								E('strong', { 'style': 'color:#10b981;' }, document.createTextNode('多线并发测速完成 · ' + res.source)),
 								'（', res.ok_wans + '/' + res.healthy_wans + ' 条线有效）：聚合实测 ',
 								E('strong', { 'style': 'color:#3b82f6;' }, Number(res.dl_mbps).toFixed(1) + ' Mbps'),
 								' · 单线均值 ', E('strong', {}, Number(res.per_wan_dl_mbps).toFixed(1) + ' Mbps')
 							]));
-							var pills = (res.wans || []).map(function(w) {
+							const pills = (res.wans || []).map(function(w) {
 								return E('span', {
 									'class': 'cq-pill ' + (w.ok ? 'ok' : 'bulk'),
 									'style': 'margin-top:6px;font-size:11.5px;'
-								}, w.name + ' (' + w.dev + '): ' + (w.ok ? (Number(w.dl_mbps).toFixed(1) + ' Mbps') : '超时/无速'));
+								}, document.createTextNode(w.name + ' (' + w.dev + '): ' + (w.ok ? (Number(w.dl_mbps).toFixed(1) + ' Mbps') : '超时/无速')));
 							});
 							statusBox.appendChild(E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;' }, pills));
 							mwanSyncWrap.style.display = 'flex';
@@ -260,7 +279,7 @@ return view.extend({
 							dlLbl.textContent = '推荐下行上限 (Mbps)';
 							ulLbl.textContent = '推荐上行上限 (Mbps，可按实测微调)';
 							statusBox.appendChild(E('div', {}, [
-								E('strong', { 'style': 'color:#10b981;' }, '测速完成 · ' + res.source),
+								E('strong', { 'style': 'color:#10b981;' }, document.createTextNode('测速完成 · ' + res.source)),
 								'：实测下行 ', E('strong', {}, Number(res.dl_mbps).toFixed(1) + ' Mbps'),
 								'（建连 ' + Number(res.connect_ms).toFixed(1) + ' ms）→ 推荐 92% 整形值：',
 								E('strong', { 'style': 'color:#3b82f6;' }, res.rec_dl_mbps + ' Mbps')
@@ -278,7 +297,7 @@ return view.extend({
 					statusBox.textContent = '测速 RPC 失败：' + String(err);
 				});
 			}
-		}, '开始 6 秒测速');
+		}, '开始测速');
 
 		ui.showModal('⚡ 一键测速校准 CampusQoS 整形带宽', [
 			E('div', { 'style': 'display:grid;gap:10px;margin:8px 0 14px;' }, [
@@ -301,16 +320,17 @@ return view.extend({
 	},
 
 	_openCustomCapModal: function(c, onDone) {
-		var dlCur = Math.round((Number(c.dl_cap_bps) || 0) / 1000);
-		var ulCur = Math.round((Number(c.ul_cap_bps) || 0) / 1000);
-		var dlInp = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'value': String(dlCur), 'min': '0', 'placeholder': 'KB/s (0=不限)' });
-		var ulInp = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'value': String(ulCur), 'min': '0', 'placeholder': 'KB/s (0=不限)' });
-		var prSel = E('select', { 'class': 'cbi-input-select' }, [
+		const dlCur = Math.round((Number(c.dl_cap_bps) || 0) / 1000);
+		const ulCur = Math.round((Number(c.ul_cap_bps) || 0) / 1000);
+		const dlInp = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'value': String(dlCur), 'min': '0', 'max': '10000000', 'placeholder': 'KB/s (0=不限)' });
+		const ulInp = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'value': String(ulCur), 'min': '0', 'max': '10000000', 'placeholder': 'KB/s (0=不限)' });
+		const prSel = E('select', { 'class': 'cbi-input-select' }, [
 			E('option', { 'value': 'normal', 'selected': c.prio === 'normal' ? 'selected' : null }, '标准优先级'),
 			E('option', { 'value': 'gaming', 'selected': c.prio === 'gaming' ? 'selected' : null }, '电竞 VIP（P0 全流量免排队）'),
 			E('option', { 'value': 'bulk',   'selected': c.prio === 'bulk'   ? 'selected' : null }, '下载限权（游戏活跃时额外压低）')
 		]);
-		ui.showModal('精确热控 · ' + (c.host ? (c.host + ' (' + c.ip + ')') : c.ip), [
+		ui.showModal('精确热控', [
+			E('p', {}, document.createTextNode(c.host ? (c.host + ' (' + c.ip + ')') : c.ip)),
 			E('div', { 'style': 'display:grid;gap:10px;margin:8px 0 14px;' }, [
 				E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '下行限速（KB/s，如 12500 = 100 Mbps，0 = 不限）'), dlInp]),
 				E('label', {}, [E('div', { 'style': 'font-size:12px;margin-bottom:4px;font-weight:600;' }, '上行限速（KB/s，如 2500 = 20 Mbps，0 = 不限）'), ulInp]),
@@ -322,13 +342,16 @@ return view.extend({
 				E('button', {
 					'class': 'cbi-button cbi-button-apply',
 					'click': function() {
-						var dVal = Math.max(0, parseInt(dlInp.value, 10) || 0);
-						var uVal = Math.max(0, parseInt(ulInp.value, 10) || 0);
-						ui.hideModal();
-						callSetClient(c.ip, dVal, uVal, prSel.value).then(function(r) {
-							ui.addNotification(null, E('p', r.ok ? ('已热生效 ' + c.ip + ' (下=' + dVal + ' KB/s, 上=' + uVal + ' KB/s, ' + prSel.value + ')') : '更新失败'), r.ok ? 'info' : 'error');
+						const dVal = readRate(dlInp, 10000000, true);
+						const uVal = readRate(ulInp, 10000000, true);
+						if (dVal === null || uVal === null) return;
+						callSetClient(c.ip, dVal, uVal, prSel.value).then((r) => {
+							if (!r || !r.ok) return showWriteError(r);
+							ui.hideModal();
+							ui.addNotification(null, E('p', {}, document.createTextNode(
+								'已保存 ' + c.ip + ' (下=' + dVal + ' KB/s, 上=' + uVal + ' KB/s, ' + prSel.value + ')')), 'info');
 							if (onDone) onDone();
-						});
+						}).catch(showWriteError);
 					}
 				}, '立即写入 BPF Map')
 			])
@@ -336,17 +359,17 @@ return view.extend({
 	},
 
 	_makeChart: function(title, leg1, col1, leg2, col2) {
-		var svg = createSvg('svg', { 'class': 'cq-svg', 'viewBox': '0 0 400 112', 'preserveAspectRatio': 'none' });
-		for (var g = 1; g <= 3; g++) {
-			var y = (g * 28).toFixed(1);
+		const svg = createSvg('svg', { 'class': 'cq-svg', 'viewBox': '0 0 400 112', 'preserveAspectRatio': 'none' });
+		for (let g = 1; g <= 3; g++) {
+			const y = (g * 28).toFixed(1);
 			svg.appendChild(createSvg('line', { x1: '0', y1: y, x2: '400', y2: y, stroke: 'rgba(128,128,128,.16)', 'stroke-width': '1', 'stroke-dasharray': '3,3' }));
 		}
-		var a1 = createSvg('polygon', { fill: col1, 'fill-opacity': '0.15', points: '' });
-		var a2 = createSvg('polygon', { fill: col2, 'fill-opacity': '0.12', points: '' });
-		var l1 = createSvg('polyline', { fill: 'none', stroke: col1, 'stroke-width': '2', 'stroke-linejoin': 'round', points: '' });
-		var l2 = createSvg('polyline', { fill: 'none', stroke: col2, 'stroke-width': '2', 'stroke-linejoin': 'round', points: '' });
+		const a1 = createSvg('polygon', { fill: col1, 'fill-opacity': '0.15', points: '' });
+		const a2 = createSvg('polygon', { fill: col2, 'fill-opacity': '0.12', points: '' });
+		const l1 = createSvg('polyline', { fill: 'none', stroke: col1, 'stroke-width': '2', 'stroke-linejoin': 'round', points: '' });
+		const l2 = createSvg('polyline', { fill: 'none', stroke: col2, 'stroke-width': '2', 'stroke-linejoin': 'round', points: '' });
 		svg.appendChild(a1); svg.appendChild(a2); svg.appendChild(l1); svg.appendChild(l2);
-		var peakEl = E('span', { 'style': 'font-size:11.5px;opacity:.72;' }, '峰值: -');
+		const peakEl = E('span', { 'style': 'font-size:11.5px;opacity:.72;' }, '峰值: -');
 		return {
 			node: E('div', { 'class': 'cq-card' }, [
 				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:13px;font-weight:700;' }, [E('span', {}, title), peakEl]),
@@ -360,38 +383,38 @@ return view.extend({
 		};
 	},
 
-	_schedulePoll: function(refreshFn, hostEl) {
-		if (hostEl) this._hostEl = hostEl;
-		var targetEl = hostEl || this._hostEl;
+	_schedulePoll(refreshFn, hostEl) {
 		if (this._pollFn) poll.remove(this._pollFn);
-		var self = this;
-		this._pollFn = function() {
-			if (targetEl && !document.body.contains(targetEl)) {
-				poll.remove(self._pollFn);
-				self._pollFn = null;
+		const tick = () => {
+			if (this._pollFn !== tick) return Promise.resolve();
+			if (!hostEl.isConnected) {
+				poll.remove(tick);
+				this._pollFn = null;
+				this._lastData = null;
 				return Promise.resolve();
 			}
-			if (self._paused || document.hidden) return Promise.resolve();
+			if (this._paused || document.hidden) return Promise.resolve();
 			return refreshFn();
 		};
-		poll.add(this._pollFn, this._interval);
+		this._pollFn = tick;
+		poll.add(tick, this._interval);
 	},
 
 	render: function(initial) {
 		this._injectCss();
-		var self = this;
+		const self = this;
 
-		var statusPill = E('span', { 'class': 'cq-pill ok' }, [E('span', { 'class': 'cq-dot' }), E('span', {}, '加载中...')]);
-		var nssPill = E('span', { 'class': 'cq-pill ok', 'style': 'display:none;' }, [E('span', { 'class': 'cq-dot' }), E('span', {}, 'NSS')]);
-		var gradePill = E('span', { 'class': 'cq-pill ok' }, '评级 -');
-		var latPill = E('span', { 'class': 'cq-pill info' }, 'RTT - ms');
-		var gamePill = E('span', { 'class': 'cq-pill info' }, '电竞通道就绪');
-		var mwanPill = E('span', { 'class': 'cq-pill ok', 'style': 'display:none;' }, 'MWAN 联动');
-		var capPill = E('span', { 'class': 'cq-pill' }, '全局上限: 不限速');
-		var rttPill = E('span', { 'class': 'cq-pill info' }, 'RPC - ms');
-		var nssNoteEl = E('div', { 'class': 'cq-nss-note' });
+		const statusPill = E('span', { 'class': 'cq-pill ok' }, [E('span', { 'class': 'cq-dot' }), E('span', {}, '加载中...')]);
+		const nssPill = E('span', { 'class': 'cq-pill ok', 'style': 'display:none;' }, [E('span', { 'class': 'cq-dot' }), E('span', {}, 'NSS')]);
+		const gradePill = E('span', { 'class': 'cq-pill ok' }, '评级 -');
+		const latPill = E('span', { 'class': 'cq-pill info' }, 'RTT - ms');
+		const gamePill = E('span', { 'class': 'cq-pill info' }, '电竞通道就绪');
+		const mwanPill = E('span', { 'class': 'cq-pill ok', 'style': 'display:none;' }, 'MWAN 联动');
+		const capPill = E('span', { 'class': 'cq-pill' }, '全局上限: 不限速');
+		const rttPill = E('span', { 'class': 'cq-pill info' }, 'RPC - ms');
+		const nssNoteEl = E('div', { 'class': 'cq-nss-note' });
 
-		var pauseBtn = E('button', {
+		const pauseBtn = E('button', {
 			'class': 'cbi-button cbi-button-neutral',
 			'click': function() {
 				self._paused = !self._paused;
@@ -399,10 +422,10 @@ return view.extend({
 			}
 		}, '暂停');
 
-		var intSel = E('select', {
+		const intSel = E('select', {
 			'change': function(ev) {
 				self._interval = Math.max(1, parseInt(ev.target.value, 10) || 2);
-				self._schedulePoll(doRefresh);
+				self._schedulePoll(doRefresh, dashboardNode);
 			}
 		}, [
 			E('option', { 'value': '1' }, '1s 刷新'),
@@ -410,10 +433,10 @@ return view.extend({
 			E('option', { 'value': '5' }, '5s 刷新')
 		]);
 
-		var mkKpi = function(title, color) {
-			var v = E('div', { 'class': 'cq-kpi-v', 'style': 'color:' + color }, '0');
-			var r = E('span', { 'style': 'font-size:11px;font-weight:600;opacity:.85;' }, '-');
-			var s = E('div', { 'class': 'cq-kpi-s' }, '-');
+		const mkKpi = function(title, color) {
+			const v = E('div', { 'class': 'cq-kpi-v', 'style': 'color:' + color }, '0');
+			const r = E('span', { 'style': 'font-size:11px;font-weight:600;opacity:.85;' }, '-');
+			const s = E('div', { 'class': 'cq-kpi-s' }, '-');
 			return {
 				node: E('div', { 'class': 'cq-card' }, [
 					E('div', { 'class': 'cq-kpi-top' }, [E('span', {}, title), r]),
@@ -423,39 +446,39 @@ return view.extend({
 			};
 		};
 
-		var kDl = mkKpi('实时总下行速率', '#10b981');
-		var kUl = mkKpi('实时总上行速率', '#3b82f6');
-		var kGm = mkKpi('P0 电竞极速通道', '#8b5cf6');
-		var kDr = mkKpi('EDT 整形丢包', '#f59e0b');
-		var kPr = mkKpi('协议分布 (TCP / UDP)', '#06b6d4');
-		var kCl = mkKpi('活跃局域网终端', '#ec4899');
+		const kDl = mkKpi('实时总下行速率', '#10b981');
+		const kUl = mkKpi('实时总上行速率', '#3b82f6');
+		const kGm = mkKpi('P0 电竞极速通道', '#8b5cf6');
+		const kDr = mkKpi('EDT 整形丢包', '#f59e0b');
+		const kPr = mkKpi('协议分布 (TCP / UDP)', '#06b6d4');
+		const kCl = mkKpi('活跃局域网终端', '#ec4899');
 
-		var chBw = this._makeChart('60 秒实时总带宽趋势 (下行 vs 上行)', '下行 ↓', '#10b981', '上行 ↑', '#3b82f6');
-		var chLat = this._makeChart('60 秒链路排队延迟趋势 (+ΔRTT ms)', '排队膨胀 +ΔRTT (ms)', '#06b6d4', '拥塞阈值线 (ms)', '#f59e0b');
-		var chGm = this._makeChart('60 秒电竞高优包 vs EDT 丢包趋势 (pps)', 'P0 游戏/语音 pps', '#8b5cf6', 'EDT 整形丢包 pps', '#ef4444');
+		const chBw = this._makeChart('60 秒实时总带宽趋势 (下行 vs 上行)', '下行 ↓', '#10b981', '上行 ↑', '#3b82f6');
+		const chLat = this._makeChart('60 秒链路排队延迟趋势 (+ΔRTT ms)', '排队膨胀 +ΔRTT (ms)', '#06b6d4', '拥塞阈值线 (ms)', '#f59e0b');
+		const chGm = this._makeChart('60 秒电竞高优包 vs EDT 丢包趋势 (pps)', 'P0 游戏/语音 pps', '#8b5cf6', 'EDT 整形丢包 pps', '#ef4444');
 
 		// Priority tier stacked bar (P0 gaming/ACK, P1-Media live stream, P1 normal, P2 bulk)
-		var tSeg0 = E('div', { 'class': 'cq-seg', 'style': 'background:#8b5cf6;width:0%' });
-		var tSegM = E('div', { 'class': 'cq-seg', 'style': 'background:#14b8a6;width:0%' });
-		var tSeg1 = E('div', { 'class': 'cq-seg', 'style': 'background:#3b82f6;width:0%' });
-		var tSeg2 = E('div', { 'class': 'cq-seg', 'style': 'background:#f59e0b;width:0%' });
-		var tLeg0 = E('span', {}, 'P0 电竞/ACK 0%');
-		var tLegM = E('span', {}, 'P1-Media 直播护航 0%');
-		var tLeg1 = E('span', {}, 'P1 标准交互 0%');
-		var tLeg2 = E('span', {}, 'P2 限权大象流 0%');
+		const tSeg0 = E('div', { 'class': 'cq-seg', 'style': 'background:#8b5cf6;width:0%' });
+		const tSegM = E('div', { 'class': 'cq-seg', 'style': 'background:#14b8a6;width:0%' });
+		const tSeg1 = E('div', { 'class': 'cq-seg', 'style': 'background:#3b82f6;width:0%' });
+		const tSeg2 = E('div', { 'class': 'cq-seg', 'style': 'background:#f59e0b;width:0%' });
+		const tLeg0 = E('span', {}, 'P0 电竞/ACK 0%');
+		const tLegM = E('span', {}, 'P1-Media 直播护航 0%');
+		const tLeg1 = E('span', {}, 'P1 标准交互 0%');
+		const tLeg2 = E('span', {}, 'P2 限权大象流 0%');
 
 		// Packet size histogram bar
-		var sSeg0 = E('div', { 'class': 'cq-seg', 'style': 'background:#10b981;width:0%' });
-		var sSeg1 = E('div', { 'class': 'cq-seg', 'style': 'background:#8b5cf6;width:0%' });
-		var sSeg2 = E('div', { 'class': 'cq-seg', 'style': 'background:#3b82f6;width:0%' });
-		var sSeg3 = E('div', { 'class': 'cq-seg', 'style': 'background:#f59e0b;width:0%' });
-		var sLeg0 = E('span', {}, '≤128B (ACK/Tick) 0%');
-		var sLeg1 = E('span', {}, '129-512B (游戏/语音) 0%');
-		var sLeg2 = E('span', {}, '513-1024B (交互) 0%');
-		var sLeg3 = E('span', {}, '>1024B (大包下载) 0%');
+		const sSeg0 = E('div', { 'class': 'cq-seg', 'style': 'background:#10b981;width:0%' });
+		const sSeg1 = E('div', { 'class': 'cq-seg', 'style': 'background:#8b5cf6;width:0%' });
+		const sSeg2 = E('div', { 'class': 'cq-seg', 'style': 'background:#3b82f6;width:0%' });
+		const sSeg3 = E('div', { 'class': 'cq-seg', 'style': 'background:#f59e0b;width:0%' });
+		const sLeg0 = E('span', {}, '≤128B (ACK/Tick) 0%');
+		const sLeg1 = E('span', {}, '129-512B (游戏/语音) 0%');
+		const sLeg2 = E('span', {}, '513-1024B (交互) 0%');
+		const sLeg3 = E('span', {}, '>1024B (大包下载) 0%');
 
 		// Client table controls
-		var searchInp = E('input', {
+		const searchInp = E('input', {
 			'type': 'text',
 			'placeholder': '搜索设备名 / IP...',
 			'style': 'padding:0 10px;border:1px solid var(--cq-bd);min-width:170px;',
@@ -464,7 +487,7 @@ return view.extend({
 				if (self._lastData) renderClients(self._lastData);
 			}
 		});
-		var sortSel = E('select', {
+		const sortSel = E('select', {
 			'change': function(ev) {
 				self._sortBy = ev.target.value;
 				if (self._lastData) renderClients(self._lastData);
@@ -475,19 +498,20 @@ return view.extend({
 			E('option', { 'value': 'game' }, '按游戏高优包排序'),
 			E('option', { 'value': 'drop' }, '按限速丢包排序')
 		]);
-		var tblBody = E('tbody', {});
+		const tblBody = E('tbody', {});
 
-		var applyQuick = function(ip, dlK, ulK, prio, label) {
-			callSetClient(ip, dlK, ulK, prio).then(function(r) {
-				ui.addNotification(null, E('p', r.ok ? ('已热更新 ' + ip + ' → ' + label + '（BPF Map 秒级生效）') : '更新失败'), r.ok ? 'info' : 'error');
+		const applyQuick = (ip, dlK, ulK, prio, label) => {
+			callSetClient(ip, dlK, ulK, prio).then((r) => {
+				if (!r || !r.ok) return showWriteError(r);
+				ui.addNotification(null, E('p', {}, document.createTextNode('已保存 ' + ip + ' → ' + label)), 'info');
 				doRefresh();
-			});
+			}).catch(showWriteError);
 		};
 
-		var renderClients = function(d) {
-			var g = d.global || {};
-			var totalLive = (Number(g.dl_bps) || 0) + (Number(g.ul_bps) || 0);
-			var list = (d.clients || []).slice();
+		const renderClients = function(d) {
+			const g = d.global || {};
+			const totalLive = (Number(g.dl_bps) || 0) + (Number(g.ul_bps) || 0);
+			let list = (d.clients || []).slice();
 			if (self._filter) {
 				list = list.filter(function(c) {
 					return (((c.host || '') + ' ' + (c.ip || '')).toLowerCase().indexOf(self._filter) !== -1);
@@ -500,30 +524,30 @@ return view.extend({
 				return (((b.rx_bps || 0) + (b.tx_bps || 0)) - ((a.rx_bps || 0) + (a.tx_bps || 0)));
 			});
 
-			var frag = document.createDocumentFragment();
+			const frag = document.createDocumentFragment();
 			if (!list.length) {
 				frag.appendChild(E('tr', {}, [E('td', { 'colspan': '7', 'style': 'text-align:center;padding:18px;opacity:.65;' }, '暂无匹配终端流量记录')]));
 			} else {
 				list.forEach(function(c) {
-					var cLive = (Number(c.rx_bps) || 0) + (Number(c.tx_bps) || 0);
-					var share = totalLive > 0 ? Math.min(100, (cLive * 100) / totalLive) : 0;
-					var cPkts = (Number(c.rx_pkts) || 0) + (Number(c.tx_pkts) || 0);
-					var cDrop = (Number(c.dl_dropped) || 0) + (Number(c.ul_dropped) || 0);
-					var dropPct = cPkts > 0 ? ((cDrop * 100) / cPkts) : 0;
-					var tcpP = Number(c.tcp_pkts) || 0, udpP = Number(c.udp_pkts) || 0;
-					var tuTot = tcpP + udpP;
-					var udpPct = tuTot > 0 ? Math.round((udpP * 100) / tuTot) : 0;
-					var activeTag = (c.ago_s || 0) <= 5
+					const cLive = (Number(c.rx_bps) || 0) + (Number(c.tx_bps) || 0);
+					const share = totalLive > 0 ? Math.min(100, (cLive * 100) / totalLive) : 0;
+					const cPkts = (Number(c.rx_pkts) || 0) + (Number(c.tx_pkts) || 0);
+					const cDrop = (Number(c.dl_dropped) || 0) + (Number(c.ul_dropped) || 0);
+					const dropPct = cPkts > 0 ? ((cDrop * 100) / cPkts) : 0;
+					const tcpP = Number(c.tcp_pkts) || 0, udpP = Number(c.udp_pkts) || 0;
+					const tuTot = tcpP + udpP;
+					const udpPct = tuTot > 0 ? Math.round((udpP * 100) / tuTot) : 0;
+					const activeTag = (c.ago_s || 0) <= 5
 						? E('span', { 'style': 'color:#10b981;font-size:11px;margin-left:5px;' }, '● 活跃')
 						: E('span', { 'style': 'opacity:.55;font-size:11px;margin-left:5px;' }, (c.ago_s || 0) + 's前');
-					var pPill = c.prio === 'gaming'
+					const pPill = c.prio === 'gaming'
 						? E('span', { 'class': 'cq-pill game' }, '电竞 VIP')
 						: (c.prio === 'bulk' ? E('span', { 'class': 'cq-pill bulk' }, '下载限权') : E('span', { 'class': 'cq-pill' }, '标准'));
 
 					frag.appendChild(E('tr', {}, [
 						E('td', {}, [
-							E('div', { 'style': 'font-weight:600;' }, [c.host || '未命名终端', activeTag]),
-							E('div', { 'class': 'cq-mono', 'style': 'opacity:.72;font-size:11.5px;' }, c.ip)
+							E('div', { 'style': 'font-weight:600;' }, [document.createTextNode(c.host || '未命名终端'), activeTag]),
+							E('div', { 'class': 'cq-mono', 'style': 'opacity:.72;font-size:11.5px;' }, document.createTextNode(c.ip))
 						]),
 						E('td', {}, [
 							E('div', { 'class': 'cq-mono', 'style': 'font-weight:600;color:#10b981;' }, '↓ ' + fmtRate(c.rx_bps)),
@@ -559,31 +583,30 @@ return view.extend({
 					]));
 				});
 			}
-			tblBody.innerHTML = '';
-			tblBody.appendChild(frag);
+			tblBody.replaceChildren(frag);
 		};
 
-		var updateUI = function(d, rtt) {
+		const updateUI = function(d, rtt) {
 			d = d || {};
 			self._lastData = d;
-			var cfg = d.config || {};
-			var g = d.global || {};
-			var pr = d.proto || {};
-			var tr = d.tiers || {};
-			var sz = d.pkt_sizes || {};
-			var lat = d.latency || {};
-			var ar = d.autorate || {};
-			var mw = d.mwan || {};
-			var nss = d.nss_offload || {};
-			var cls = d.clients || [];
+			const cfg = d.config || {};
+			const g = d.global || {};
+			const pr = d.proto || {};
+			const tr = d.tiers || {};
+			const sz = d.pkt_sizes || {};
+			const lat = d.latency || {};
+			const ar = d.autorate || {};
+			const mw = d.mwan || {};
+			const nss = d.nss_offload || {};
+			const cls = d.clients || [];
 
 			// Top status strip
 			statusPill.className = 'cq-pill ' + (d.running ? 'ok' : 'warn');
 			statusPill.lastChild.textContent = d.running ? ('eBPF clsact/TCX 双向在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
 
 			if (nss.qdisc_active) {
-				var ulM = (Number(nss.ul_kbit) || 0) / 1000;
-				var ulStr = ulM >= 100 ? ulM.toFixed(0) : (ulM === Math.floor(ulM) ? ulM.toFixed(0) : ulM.toFixed(1));
+				const ulM = (Number(nss.ul_kbit) || 0) / 1000;
+				const ulStr = ulM >= 100 ? ulM.toFixed(0) : (ulM === Math.floor(ulM) ? ulM.toFixed(0) : ulM.toFixed(1));
 				nssPill.style.display = '';
 				nssPill.className = 'cq-pill ok';
 				nssPill.lastChild.textContent = '硬件加速已启用';
@@ -604,7 +627,7 @@ return view.extend({
 				nssNoteEl.style.display = 'none';
 			}
 
-			var gr = lat.grade || 'N/A';
+			const gr = lat.grade || 'N/A';
 			gradePill.className = 'cq-pill ' + (gr === 'A+' || gr === 'A' ? 'ok' : (gr === 'B' ? 'warn' : (gr === 'N/A' ? 'info' : 'bulk')));
 			gradePill.textContent = gr === 'A+' ? 'A+ 电竞零抖动' : (gr === 'A' ? 'A 流畅' : (gr === 'B' ? 'B 轻度排队' : (gr === 'N/A' ? '延迟探测中' : (gr + ' 链路拥塞'))));
 			latPill.textContent = (lat.samples > 0)
@@ -619,12 +642,12 @@ return view.extend({
 				gamePill.textContent = cfg.game_prio ? '电竞 P0 通道待命中（常规满速）' : '电竞优先已关闭';
 			}
 
-			var arTag = ar.enabled
+			const arTag = ar.enabled
 				? ('AutoRate(' + (ar.state === 'backing_off' ? '拥塞降速' : (ar.state === 'probing_up' ? '顺畅提速' : '稳态')) + ', 调速 ' + (ar.adjustments || 0) + '次) ')
 				: '';
-			var dlCap = Number(cfg.eff_dl_bps || cfg.dl_rate_bps) || 0;
-			var ulCap = Number(cfg.eff_ul_bps || cfg.ul_rate_bps) || 0;
-			var capTxt = (dlCap > 0 || ulCap > 0)
+			const dlCap = Number(cfg.eff_dl_bps || cfg.dl_rate_bps) || 0;
+			const ulCap = Number(cfg.eff_ul_bps || cfg.ul_rate_bps) || 0;
+			const capTxt = (dlCap > 0 || ulCap > 0)
 				? (arTag + '上限: ↓' + (dlCap > 0 ? fmtRate(dlCap) : '不限速') + ' / ↑' + (ulCap > 0 ? fmtRate(ulCap) : '不限速'))
 				: '全局上限: 监控模式（不限速）';
 			capPill.textContent = capTxt;
@@ -633,7 +656,7 @@ return view.extend({
 				mwanPill.style.display = '';
 				if (mw.sync_enabled && mw.scale_factor >= 2) {
 					mwanPill.className = 'cq-pill ok';
-					var fStr = (mw.flow_dl_bps > 0) ? (' · 单流≤' + fmtRate(mw.flow_dl_bps)) : '';
+					const fStr = (mw.flow_dl_bps > 0) ? (' · 单流≤' + fmtRate(mw.flow_dl_bps)) : '';
 					mwanPill.textContent = 'MWAN 联动 · ' + mw.healthy_wans + '/' + mw.configured_wans + ' 线聚合 (×' + mw.scale_factor + fStr + ')';
 				} else if (mw.sync_enabled) {
 					mwanPill.className = 'cq-pill info';
@@ -651,7 +674,7 @@ return view.extend({
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
 
 			// 6 KPI Cards
-			var hwTag = nss.ecm_active ? ' · NSS融合' : '';
+			const hwTag = nss.ecm_active ? ' · NSS融合' : '';
 			kDl.v.textContent = fmtRate(g.dl_bps);
 			kDl.r.textContent = '峰值 ' + fmtRate(g.peak_dl_bps);
 			kDl.s.textContent = '累计 ' + fmtBytes(g.rx_bytes) + ' · ' + (g.rx_pps || 0) + ' pps' + hwTag;
@@ -664,25 +687,25 @@ return view.extend({
 			kGm.r.textContent = '峰值 ' + (g.peak_game_pps || 0) + ' pps';
 			kGm.s.textContent = '游戏 ' + fmtBytes(g.game_bytes) + ' (' + fmtNum(g.game_pkts) + '包) · ACK加速 ' + fmtNum(g.ack_pkts);
 
-			var totDrop = (Number(g.dl_dropped) || 0) + (Number(g.ul_dropped) || 0);
-			var totPkts = (Number(g.rx_pkts) || 0) + (Number(g.tx_pkts) || 0);
-			var dropPct = totPkts > 0 ? (totDrop * 100 / totPkts) : 0;
-			var ecnCnt = Number(g.ecn_marked) || 0;
+			const totDrop = (Number(g.dl_dropped) || 0) + (Number(g.ul_dropped) || 0);
+			const totPkts = (Number(g.rx_pkts) || 0) + (Number(g.tx_pkts) || 0);
+			const dropPct = totPkts > 0 ? (totDrop * 100 / totPkts) : 0;
+			const ecnCnt = Number(g.ecn_marked) || 0;
 			kDr.v.textContent = fmtNum(totDrop);
 			kDr.r.textContent = dropPct.toFixed(2) + '% 丢包 · ECN ' + fmtNum(ecnCnt);
 			kDr.s.textContent = '单设备 ' + fmtNum((g.per_ip_dl_dropped || 0) + (g.per_ip_ul_dropped || 0)) +
 				' · 全局防抖 ' + fmtNum((g.global_dl_dropped || 0) + (g.global_ul_dropped || 0));
 
-			var tcpB = Number(pr.tcp_bytes) || 0, udpB = Number(pr.udp_bytes) || 0, v6B = Number(pr.ipv6_bytes) || 0;
-			var protoB = tcpB + udpB;
-			var tcpPct = protoB > 0 ? (tcpB * 100 / protoB) : 0;
-			var udpPct = protoB > 0 ? (udpB * 100 / protoB) : 0;
+			const tcpB = Number(pr.tcp_bytes) || 0, udpB = Number(pr.udp_bytes) || 0, v6B = Number(pr.ipv6_bytes) || 0;
+			const protoB = tcpB + udpB;
+			const tcpPct = protoB > 0 ? (tcpB * 100 / protoB) : 0;
+			const udpPct = protoB > 0 ? (udpB * 100 / protoB) : 0;
 			kPr.v.textContent = tcpPct.toFixed(0) + '% / ' + udpPct.toFixed(0) + '%';
 			kPr.r.textContent = 'IPv6 ' + fmtBytes(v6B) + ' · ICMP ' + fmtNum(pr.icmp_pkts);
 			kPr.s.textContent = 'TCP ' + fmtBytes(tcpB) + ' · UDP ' + fmtBytes(udpB);
 
-			var vipCnt = 0, capCnt = 0;
-			for (var i = 0; i < cls.length; i++) {
+			let vipCnt = 0, capCnt = 0;
+			for (let i = 0; i < cls.length; i++) {
 				if (cls[i].prio === 'gaming') vipCnt++;
 				if ((cls[i].dl_cap_bps || 0) > 0 || (cls[i].ul_cap_bps || 0) > 0) capCnt++;
 			}
@@ -691,13 +714,13 @@ return view.extend({
 			kCl.s.textContent = '内网/本地管理直通绕过 ' + fmtNum(g.bypassed_local) + ' 包';
 
 			// 60s SVG Charts directly from qos-core backend ring buffer
-			var hist = d.history || [];
-			var dlArr = [], ulArr = [], gmArr = [], drArr = [], latArr = [], thrArr = [];
-			var thrMs = Number(ar.rtt_thresh_ms || 15);
-			var maxBw = 1000, maxGm = 10, maxLat = Math.max(20, thrMs * 1.4);
-			for (var h = 0; h < hist.length; h++) {
-				var pt = hist[h];
-				var dv = pt[0] || 0, uv = pt[1] || 0, gv = pt[2] || 0, rv = pt[3] || 0, lv = (pt[4] || 0) / 10.0;
+			const hist = d.history || [];
+			const dlArr = [], ulArr = [], gmArr = [], drArr = [], latArr = [], thrArr = [];
+			const thrMs = Number(ar.rtt_thresh_ms || 15);
+			let maxBw = 1000, maxGm = 10, maxLat = Math.max(20, thrMs * 1.4);
+			for (let h = 0; h < hist.length; h++) {
+				const pt = hist[h];
+				const dv = pt[0] || 0, uv = pt[1] || 0, gv = pt[2] || 0, rv = pt[3] || 0, lv = (pt[4] || 0) / 10.0;
 				dlArr.push(dv); ulArr.push(uv); gmArr.push(gv); drArr.push(rv); latArr.push(lv); thrArr.push(thrMs);
 				if (dv > maxBw) maxBw = dv;
 				if (uv > maxBw) maxBw = uv;
@@ -705,31 +728,31 @@ return view.extend({
 				if (rv > maxGm) maxGm = rv;
 				if (lv > maxLat) maxLat = lv;
 			}
-			var pDl = svgLinePts(dlArr, maxBw, 400, 112, 4);
-			var pUl = svgLinePts(ulArr, maxBw, 400, 112, 4);
+			const pDl = svgLinePts(dlArr, maxBw, 400, 112, 4);
+			const pUl = svgLinePts(ulArr, maxBw, 400, 112, 4);
 			chBw.l1.setAttribute('points', pDl); chBw.a1.setAttribute('points', svgAreaPts(pDl, 112, 4));
 			chBw.l2.setAttribute('points', pUl); chBw.a2.setAttribute('points', svgAreaPts(pUl, 112, 4));
 			chBw.peak.textContent = '窗口峰值: ' + fmtKbps(maxBw);
 
-			var pLat = svgLinePts(latArr, maxLat, 400, 112, 4);
-			var pThr = svgLinePts(thrArr, maxLat, 400, 112, 4);
+			const pLat = svgLinePts(latArr, maxLat, 400, 112, 4);
+			const pThr = svgLinePts(thrArr, maxLat, 400, 112, 4);
 			chLat.l1.setAttribute('points', pLat); chLat.a1.setAttribute('points', svgAreaPts(pLat, 112, 4));
 			chLat.l2.setAttribute('points', pThr); chLat.a2.setAttribute('points', '');
 			chLat.peak.textContent = '当前 +Δ' + Number(lat.delta_ms || 0).toFixed(1) + 'ms · 阈值 ' + thrMs.toFixed(0) + 'ms';
 
-			var pGm = svgLinePts(gmArr, maxGm, 400, 112, 4);
-			var pDr = svgLinePts(drArr, maxGm, 400, 112, 4);
+			const pGm = svgLinePts(gmArr, maxGm, 400, 112, 4);
+			const pDr = svgLinePts(drArr, maxGm, 400, 112, 4);
 			chGm.l1.setAttribute('points', pGm); chGm.a1.setAttribute('points', svgAreaPts(pGm, 112, 4));
 			chGm.l2.setAttribute('points', pDr); chGm.a2.setAttribute('points', svgAreaPts(pDr, 112, 4));
 			chGm.peak.textContent = '窗口峰值: ' + fmtNum(maxGm) + ' pps';
 
 			// Priority tier distribution bar (by packets; media_pkts is a protected subset of p1_pkts)
-			var p0p = Number(tr.p0_pkts) || 0, mp = Number(tr.media_pkts) || 0;
-			var p1Raw = Number(tr.p1_pkts) || 0, p1p = Math.max(0, p1Raw - mp), p2p = Number(tr.p2_pkts) || 0;
-			var p1BytesRaw = Number(tr.p1_bytes) || 0, mBytes = Number(tr.media_bytes) || 0;
-			var p1Bytes = Math.max(0, p1BytesRaw - mBytes);
-			var tDen = (p0p + mp + p1p + p2p) || 1;
-			var r0 = p0p * 100 / tDen, rm = mp * 100 / tDen, r1 = p1p * 100 / tDen, r2 = p2p * 100 / tDen;
+			const p0p = Number(tr.p0_pkts) || 0, mp = Number(tr.media_pkts) || 0;
+			const p1Raw = Number(tr.p1_pkts) || 0, p1p = Math.max(0, p1Raw - mp), p2p = Number(tr.p2_pkts) || 0;
+			const p1BytesRaw = Number(tr.p1_bytes) || 0, mBytes = Number(tr.media_bytes) || 0;
+			const p1Bytes = Math.max(0, p1BytesRaw - mBytes);
+			const tDen = (p0p + mp + p1p + p2p) || 1;
+			const r0 = p0p * 100 / tDen, rm = mp * 100 / tDen, r1 = p1p * 100 / tDen, r2 = p2p * 100 / tDen;
 			tSeg0.style.width = r0.toFixed(1) + '%';
 			tSegM.style.width = rm.toFixed(1) + '%';
 			tSeg1.style.width = r1.toFixed(1) + '%';
@@ -740,9 +763,9 @@ return view.extend({
 			tLeg2.textContent = 'P2 限权大象流 ' + r2.toFixed(1) + '% (' + fmtBytes(tr.p2_bytes) + ')';
 
 			// Packet size histogram bar
-			var z0 = Number(sz.tiny) || 0, z1 = Number(sz.small) || 0, z2 = Number(sz.med) || 0, z3 = Number(sz.large) || 0;
-			var zDen = (z0 + z1 + z2 + z3) || 1;
-			var zr0 = z0 * 100 / zDen, zr1 = z1 * 100 / zDen, zr2 = z2 * 100 / zDen, zr3 = z3 * 100 / zDen;
+			const z0 = Number(sz.tiny) || 0, z1 = Number(sz.small) || 0, z2 = Number(sz.med) || 0, z3 = Number(sz.large) || 0;
+			const zDen = (z0 + z1 + z2 + z3) || 1;
+			const zr0 = z0 * 100 / zDen, zr1 = z1 * 100 / zDen, zr2 = z2 * 100 / zDen, zr3 = z3 * 100 / zDen;
 			sSeg0.style.width = zr0.toFixed(1) + '%';
 			sSeg1.style.width = zr1.toFixed(1) + '%';
 			sSeg2.style.width = zr2.toFixed(1) + '%';
@@ -755,18 +778,25 @@ return view.extend({
 			renderClients(d);
 		};
 
-		var doRefresh = function() {
-			var t0 = performance.now();
-			return callStats().then(function(data) {
-				updateUI(data || {}, performance.now() - t0);
-			}).catch(function() {});
+		let refreshId = 0;
+		const doRefresh = () => {
+			const requestId = ++refreshId;
+			const t0 = performance.now();
+			return callStats().then((data) => {
+				if (dashboardNode.isConnected && requestId === refreshId)
+					updateUI(data || {}, performance.now() - t0);
+			}).catch(() => {
+				if (!dashboardNode.isConnected || requestId !== refreshId) return;
+				statusPill.className = 'cq-pill warn';
+				statusPill.lastChild.textContent = 'RPC 失败，显示上次数据';
+			});
 		};
 
-		var dashboardNode = E('div', { 'class': 'cq-wrap' }, [
+		const dashboardNode = E('div', { 'class': 'cq-wrap' }, [
 			E('div', { 'class': 'cq-hero' }, [
 				E('div', {}, [
 					E('div', { 'style': 'font-size:18px;font-weight:700;margin-bottom:4px;' }, 'CampusQoS · Rust + Aya eBPF 电竞智能流控中心'),
-					E('div', { 'style': 'font-size:12.5px;opacity:.75;' }, '双向 br-lan 原生 clsact/TCX 引擎 · 零 IFB 折返 · P0 游戏/语音自动识别与动态余量预留 · 5ms BPF Map 热生效 · 与 CampusGuard 防检测零冲突。')
+					E('div', { 'style': 'font-size:12.5px;opacity:.75;' }, '双向 br-lan 原生 clsact/TCX 引擎 · 零 IFB 折返 · P0 游戏/语音自动识别与动态余量预留 · BPF Map 热重载。')
 				]),
 				E('div', { 'class': 'cq-ctrls' }, [
 					E('button', {
@@ -831,16 +861,18 @@ return view.extend({
 
 		if (initial && initial.data)
 			updateUI(initial.data, initial.rtt || 0);
-		this._schedulePoll(doRefresh, dashboardNode);
 
-		var m = new form.Map('campusqos');
-		var s = m.section(form.NamedSection, 'main', '_dash');
+		const m = new form.Map('campusqos');
+		let s = m.section(form.NamedSection, 'main', '_dash');
 		s.anonymous = true;
 		s.render = function() { return dashboardNode; };
 
 		s = m.section(form.NamedSection, 'main', 'main', _('全局带宽上限与电竞护航参数'));
-		var o = s.option(form.Flag, 'enabled', _('启用 CampusQoS eBPF 引擎')); o.rmempty = false;
+		let o = s.option(form.Flag, 'enabled', _('启用 CampusQoS eBPF 引擎')); o.rmempty = false;
 		o = s.option(form.Value, 'iface', _('挂载网桥接口')); o.default = 'br-lan';
+		o.validate = (section, value) =>
+			/^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,14}$/.test(value) && value !== '.' && value !== '..'
+				? true : _('请输入有效的网络接口名（最多 15 个字符）');
 		o = s.option(form.Value, 'dl_mbps', _('下行带宽上限 (Mbps，0=仅监控不限速)'),
 			_('单线模式填总下行 × 92%；开启下方「CampusMWAN 多线动态联动」后填单条线路下行 × 92%（自动按在线健康线路数动态 × N）。'));
 		o.datatype = 'ufloat'; o.default = '0';
@@ -898,6 +930,9 @@ return view.extend({
 		o = s.option(form.Value, 'dl_kbps', _('下行限速 (KB/s，0=不限)')); o.datatype = 'uinteger'; o.default = '0';
 		o = s.option(form.Value, 'ul_kbps', _('上行限速 (KB/s，0=不限)')); o.datatype = 'uinteger'; o.default = '0';
 
-		return m.render();
+		return m.render().then((node) => {
+			this._schedulePoll(doRefresh, dashboardNode);
+			return node;
+		});
 	}
 });

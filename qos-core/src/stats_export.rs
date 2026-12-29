@@ -13,7 +13,7 @@ use qos_common::{
 use crate::autorate::{AutoRateStatus, LatencySnapshot};
 use crate::mwan_sync::MwanSyncSnapshot;
 use crate::nss_qdisc::NssQdiscSnapshot;
-use crate::sys_tuner::TunerSnapshot;
+use crate::sys_tuner::{GameActivity, TunerSnapshot};
 
 const HISTORY_CAP: usize = 60;
 
@@ -44,9 +44,28 @@ fn json_esc(s: &str) -> String {
     out
 }
 
+pub type WanTotals = (u64, u64, u64, u64, u64);
+
+pub struct Telemetry<'a> {
+    pub iface: &'a str,
+    pub uptime_s: u64,
+    pub now_mono_s: f64,
+    pub cfg: &'a GlobalConfig,
+    pub gs: &'a GlobalState,
+    pub policies: &'a HashMap<u32, ClientPolicy>,
+    pub clients: &'a [(u32, ClientState)],
+    pub lat: &'a LatencySnapshot,
+    pub ar: &'a AutoRateStatus,
+    pub mwan: &'a MwanSyncSnapshot,
+    pub tuner: Option<&'a TunerSnapshot>,
+    pub nss_qdisc: Option<&'a NssQdiscSnapshot>,
+    pub wan_totals: Option<WanTotals>,
+}
+
 pub struct RateTracker {
+    last_game: Option<(u64, f64)>,
     prev_global: Option<(GlobalState, f64)>,
-    prev_wan_totals: Option<((u64, u64, u64, u64, u64), f64)>,
+    prev_wan_totals: Option<(WanTotals, f64)>,
     hw_rx_bytes: u64,
     hw_tx_bytes: u64,
     hw_rx_pkts: u64,
@@ -62,6 +81,7 @@ pub struct RateTracker {
 impl RateTracker {
     pub fn new() -> Self {
         Self {
+            last_game: None,
             prev_global: None,
             prev_wan_totals: None,
             hw_rx_bytes: 0,
@@ -79,20 +99,23 @@ impl RateTracker {
 
     pub fn render_json(
         &mut self,
-        iface: &str,
-        uptime_s: u64,
-        now_mono_s: f64,
-        cfg: &GlobalConfig,
-        gs: &GlobalState,
-        policies: &HashMap<u32, ClientPolicy>,
-        clients: &[(u32, ClientState)],
-        lat: &LatencySnapshot,
-        ar: &AutoRateStatus,
-        mwan: &MwanSyncSnapshot,
-        tuner: Option<&TunerSnapshot>,
-        nss_qdisc: Option<&NssQdiscSnapshot>,
-        wan_totals: Option<(u64, u64, u64, u64, u64)>,
-    ) -> (String, u64, u64, u64, bool) {
+        telemetry: Telemetry<'_>,
+    ) -> (String, u64, u64, u64, GameActivity) {
+        let Telemetry {
+            iface,
+            uptime_s,
+            now_mono_s,
+            cfg,
+            gs,
+            policies,
+            clients,
+            lat,
+            ar,
+            mwan,
+            tuner,
+            nss_qdisc,
+            wan_totals,
+        } = telemetry;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -188,19 +211,27 @@ impl RateTracker {
             delta_rtt_x10: (lat.delta_ms.max(0.0) * 10.0).round() as u64,
         });
 
+        // Monitor mode can leave last_now_ns frozen indefinitely after the last game packet.
+        if self.last_game.map(|(stamp, _)| stamp) != Some(gs.last_game_ns) {
+            let age = gs.last_now_ns.saturating_sub(gs.last_game_ns) as f64 / 1e9;
+            self.last_game = Some((gs.last_game_ns, now_mono_s - age));
+        }
         let game_active = cfg.game_prio_enabled != 0
             && gs.last_game_ns > 0
-            && gs.last_now_ns.saturating_sub(gs.last_game_ns) < GAME_ACTIVE_WINDOW_NS;
+            && gs.last_now_ns.saturating_sub(gs.last_game_ns) < GAME_ACTIVE_WINDOW_NS
+            && self
+                .last_game
+                .is_some_and(|(_, seen)| now_mono_s - seen < GAME_ACTIVE_WINDOW_NS as f64 / 1e9);
 
         let eff_dl_cap = if cfg.dl_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
-            (cfg.dl_rate_bps * keep) / 100
+            (u128::from(cfg.dl_rate_bps) * u128::from(keep) / 100) as u64
         } else {
             cfg.dl_rate_bps
         };
         let eff_ul_cap = if cfg.ul_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
-            (cfg.ul_rate_bps * keep) / 100
+            (u128::from(cfg.ul_rate_bps) * u128::from(keep) / 100) as u64
         } else {
             cfg.ul_rate_bps
         };
@@ -239,7 +270,13 @@ impl RateTracker {
                 };
             next_prev.insert(
                 ip_u32,
-                (st.rx_bytes, st.tx_bytes, st.rx_pkts, st.tx_pkts, st.game_pkts),
+                (
+                    st.rx_bytes,
+                    st.tx_bytes,
+                    st.rx_pkts,
+                    st.tx_pkts,
+                    st.game_pkts,
+                ),
             );
             let last_s = if active_now {
                 now_mono_s
@@ -250,13 +287,10 @@ impl RateTracker {
                     .unwrap_or(now_mono_s)
             };
             next_last_seen_s.insert(ip_u32, last_s);
-            let mono_ago_s = (now_mono_s - last_s).max(0.0) as u64;
+            // In monitor mode the kernel timestamp can freeze. Counter activity
+            // above is the best local estimate of when this client was last seen.
+            let ago_s = (now_mono_s - last_s).max(0.0) as u64;
             let pol = policies.get(&ip_u32).copied().unwrap_or_default();
-            let ago_s = if gs.last_now_ns > st.last_seen_ns {
-                ((gs.last_now_ns - st.last_seen_ns) / 1_000_000_000).min(mono_ago_s)
-            } else {
-                mono_ago_s
-            };
             rows.push(Row {
                 ip_u32,
                 rx_bps,
@@ -440,7 +474,17 @@ impl RateTracker {
             );
         }
         out.push_str("]}\n");
-        (out, dl_bps, ul_bps, rx_pps.saturating_add(tx_pps), game_active)
+        (
+            out,
+            dl_bps,
+            ul_bps,
+            rx_pps.saturating_add(tx_pps),
+            if game_active {
+                GameActivity::Active
+            } else {
+                GameActivity::Idle
+            },
+        )
     }
 }
 
@@ -448,10 +492,8 @@ pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
     }
     let tmp_name = format!(
         "{}.tmp.{}",
@@ -461,21 +503,49 @@ pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
         std::process::id()
     );
     let tmp = path.with_file_name(tmp_name);
-    let _ = fs::remove_file(&tmp);
+    if let Err(e) = fs::remove_file(&tmp) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(data.as_bytes())?;
-    drop(f);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let result = f
+        .write_all(data.as_bytes())
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        if let Err(e) = fs::remove_file(&tmp) {
+            eprintln!("[qos-core] remove incomplete {}: {e}", tmp.display());
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_write_preserves_destination_and_cleans_up_on_rename_error() {
+        let dir = std::env::current_dir()
+            .expect("working directory")
+            .join(format!("qos-stats-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("test directory");
+        let path = dir.join("stats");
+        write_atomic(&path, "first").expect("create stats");
+        write_atomic(&path, "next").expect("replace stats");
+        assert_eq!(fs::read_to_string(&path).expect("read stats"), "next");
+        fs::remove_file(&path).expect("remove fixture");
+        fs::create_dir(&path).expect("block rename");
+        assert!(write_atomic(&path, "unpublished").is_err());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir).expect("list directory").count(), 1);
+        fs::remove_dir(&path).expect("remove fixture directory");
+        fs::remove_dir(&dir).expect("remove test directory");
+    }
 
     #[test]
     fn monitor_mode_ago_s_tracks_counter_activity() {
@@ -498,25 +568,54 @@ mod tests {
         let mwan = MwanSyncSnapshot::default();
         let ip = u32::from(Ipv4Addr::new(192, 168, 100, 10));
 
-        let mut gs = GlobalState::default();
-        gs.last_now_ns = 10_000_000_000;
-        let mut st = ClientState::default();
-        st.last_seen_ns = 10_000_000_000;
-        st.rx_bytes = 1000;
-        st.rx_pkts = 1;
+        let mut gs = GlobalState {
+            last_now_ns: 10_000_000_000,
+            last_game_ns: 10_000_000_000,
+            ..Default::default()
+        };
+        let mut st = ClientState {
+            last_seen_ns: 10_000_000_000,
+            rx_bytes: 1000,
+            rx_pkts: 1,
+            ..Default::default()
+        };
 
-        let _ = tracker.render_json("br-lan", 1, 10.0, &cfg, &gs, &policies, &[(ip, st)], &lat, &ar, &mwan, None, None, None);
+        let mut render = |uptime_s, now_mono_s, gs: &GlobalState, st| {
+            tracker.render_json(Telemetry {
+                iface: "br-lan",
+                uptime_s,
+                now_mono_s,
+                cfg: &cfg,
+                gs,
+                policies: &policies,
+                clients: &[(ip, st)],
+                lat: &lat,
+                ar: &ar,
+                mwan: &mwan,
+                tuner: None,
+                nss_qdisc: None,
+                wan_totals: None,
+            })
+        };
+        assert_eq!(render(1, 10.0, &gs, st).4, GameActivity::Active);
+        assert_eq!(render(4, 13.0, &gs, st).4, GameActivity::Idle);
 
         // Advance kernel global clock (e.g. from a game packet on another client) while monitor-mode st.last_seen_ns stays frozen.
         gs.last_now_ns = 100_000_000_000;
         st.rx_bytes = 2500;
         st.rx_pkts = 2;
-        let (j_active, ..) = tracker.render_json("br-lan", 91, 100.0, &cfg, &gs, &policies, &[(ip, st)], &lat, &ar, &mwan, None, None, None);
-        assert!(j_active.contains("\"ago_s\":0"), "active client must report ago_s=0, got: {j_active}");
+        let (j_active, ..) = render(91, 100.0, &gs, st);
+        assert!(
+            j_active.contains("\"ago_s\":0"),
+            "active client must report ago_s=0, got: {j_active}"
+        );
 
         // Idle for 7 seconds with no counter change -> ago_s advances to 7.
         gs.last_now_ns = 107_000_000_000;
-        let (j_idle, ..) = tracker.render_json("br-lan", 98, 107.0, &cfg, &gs, &policies, &[(ip, st)], &lat, &ar, &mwan, None, None, None);
-        assert!(j_idle.contains("\"ago_s\":7"), "idle client must report ago_s=7, got: {j_idle}");
+        let (j_idle, ..) = render(98, 107.0, &gs, st);
+        assert!(
+            j_idle.contains("\"ago_s\":7"),
+            "idle client must report ago_s=7, got: {j_idle}"
+        );
     }
 }

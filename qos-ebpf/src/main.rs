@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 #![feature(core_intrinsics)]
-#![allow(internal_features)]
+#![allow(internal_features, reason = "EDT clock updates use the nightly atomic_cxchg intrinsic")]
 
 use core::intrinsics::{atomic_cxchg, AtomicOrdering};
 
@@ -113,20 +113,26 @@ fn matches_custom_port(opt_flags: u32, proto: u8, sport: u16, dport: u16) -> boo
         return false;
     }
     let ks = custom_port_key(proto, sport);
+    // SAFETY: Only presence is tested. No reference to the source-port value survives this lookup.
     if unsafe { CUSTOM_PORTS.get(&ks) }.is_some() {
         return true;
     }
     let kd = custom_port_key(proto, dport);
+    // SAFETY: Only the Option discriminant is used, even if userspace replaces this port.
     unsafe { CUSTOM_PORTS.get(&kd) }.is_some()
 }
 
 #[inline(always)]
 fn atomic_load_u64(ptr: *mut u64) -> u64 {
+    // SAFETY: Callers pass an aligned, initialized u64 in a live map value.
+    // Volatile access alone does not synchronize concurrent writers.
     unsafe { core::ptr::read_volatile(ptr) }
 }
 
 #[inline(always)]
 fn atomic_store_u64(ptr: *mut u64, val: u64) {
+    // SAFETY: The destination is a writable, aligned map clock field. This store
+    // requires serialized writers to avoid losing concurrent updates.
     unsafe {
         core::ptr::write_volatile(ptr, val);
     }
@@ -136,8 +142,10 @@ fn atomic_store_u64(ptr: *mut u64, val: u64) {
 fn maybe_update_last_now(clk_ptr: *mut GlobalClock, now: u64) {
     // Throttle shared cache-line writes to 4 Hz instead of per-packet so dual-core
     // ingress/egress never bounce GLOBAL_CLOCK across cores on every packet.
+    // SAFETY: GLOBAL_CLOCK[0] was checked by the caller and its u64 fields are aligned.
     let prev = unsafe { atomic_load_u64(&mut (*clk_ptr).last_now_ns) };
     if now.saturating_sub(prev) >= LAST_NOW_THROTTLE_NS {
+        // SAFETY: The same fixed array slot remains writable for the duration of this hook.
         unsafe { atomic_store_u64(&mut (*clk_ptr).last_now_ns, now) };
     }
 }
@@ -191,6 +199,8 @@ fn edt_check_and_advance(
         if next > limit {
             return EDT_DROP;
         }
+        // SAFETY: The caller supplies an aligned u64 clock in writable map storage.
+        // All competing accesses to this field must also be atomic.
         let (actual, ok) = unsafe {
             atomic_cxchg::<u64, { AtomicOrdering::Relaxed }, { AtomicOrdering::Relaxed }>(
                 last_ns_ptr,
@@ -242,9 +252,11 @@ fn record_real_game_pkt(now: u64) {
     let Some(pps_ptr) = GAME_PPS.get_ptr_mut(0) else {
         return;
     };
+    // SAFETY: Both successful lookups are CPU-local and the two maps cannot alias.
     let active = unsafe { record_game_pps_window(&mut (*sc_ptr).game_sec, &mut *pps_ptr, now) };
     if active {
         if let Some(clk_ptr) = GLOBAL_CLOCK.get_ptr_mut(0) {
+            // SAFETY: The lookup returned the fixed, writable GLOBAL_CLOCK[0] timestamp slot.
             unsafe {
                 atomic_store_u64(&mut (*clk_ptr).last_game_ns, now);
             }
@@ -283,6 +295,7 @@ fn effective_flow_rate(is_download: bool, global_rate: u64, scale_pct: u64) -> u
     let Some(p) = FLOW_CAP.get_ptr(idx) else {
         return global_rate;
     };
+    // SAFETY: The direction selects slot 0 or 1 and get_ptr returned an aligned u64.
     let mut cap = unsafe { core::ptr::read_volatile(p) };
     if cap == 0 {
         return global_rate;
@@ -320,6 +333,8 @@ fn check_flow_edt(
             }
         }
     };
+    // SAFETY: The successful LRU lookup provides an aligned clock field. No local
+    // FLOW_CLOCK mutation intervenes before the EDT operation.
     unsafe {
         edt_check_and_advance(
             &mut (*fc_ptr).last_ns as *mut u64,
@@ -341,6 +356,7 @@ fn try_mark_ipv4_ecn(ctx: &TcContext, ver_ihl: u8, tos: u8) -> bool {
     let new_tos = tos | 0x03;
     let old_word = u16::from_ne_bytes([ver_ihl, tos]);
     let new_word = u16::from_ne_bytes([ver_ihl, new_tos]);
+    // SAFETY: new_tos is one initialized byte and the skb helper checks the destination range.
     let stored = unsafe {
         bpf_skb_store_bytes(
             ctx.skb.skb as *mut _,
@@ -353,6 +369,8 @@ fn try_mark_ipv4_ecn(ctx: &TcContext, ver_ihl: u8, tos: u8) -> bool {
     if stored != 0 {
         return false;
     }
+    // SAFETY: The TC context still owns the skb. The helper checks the checksum offset
+    // and the replacement arguments represent two-byte header words.
     unsafe {
         bpf_l3_csum_replace(
             ctx.skb.skb as *mut _,
@@ -372,6 +390,7 @@ fn try_mark_ipv6_ecn(ctx: &TcContext, b1: u8) -> bool {
         return false;
     }
     let new_b1 = b1 | 0x30;
+    // SAFETY: new_b1 is one initialized byte. The helper checks the skb write range.
     unsafe {
         bpf_skb_store_bytes(
             ctx.skb.skb as *mut _,
@@ -390,6 +409,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         None => return TC_ACT_OK,
     };
     let mut hdr = [0u8; 56];
+    // SAFETY: hdr holds 56 bytes. The helper checks the skb before copying 54 bytes.
     if unsafe {
         bpf_skb_load_bytes(
             ctx.skb.skb as *const _,
@@ -423,6 +443,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         || (src0 == 0xfe && (src1 & 0xc0) == 0x80)
         || ((src0 & 0xfe) == 0xfc && (dst0 & 0xfe) == 0xfc)
     {
+        // SAFETY: gs_ptr is the checked CPU-local GLOBAL_STATS slot for this packet.
         unsafe { (*gs_ptr).total_bypassed_local += 1 };
         return TC_ACT_OK;
     }
@@ -432,6 +453,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
     let b1 = hdr[ETH_HDR_LEN + 1];
     let pkt_len = (ctx.len() as u64).max((payload_len as u64) + 40);
     let ip_equiv_len = payload_len.saturating_add(40);
+    // SAFETY: TC programs may call the monotonic clock helper without pointer arguments.
     let now = unsafe { bpf_ktime_get_ns() };
 
     // Walk up to 4 IPv6 extension headers (Hop-by-Hop, Routing, Fragment, Destination Options).
@@ -441,6 +463,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
     while ext_steps < 4 {
         if proto == 0 || proto == 43 || proto == 60 {
             let mut ext = [0u8; 2];
+            // SAFETY: ext has two writable bytes and the skb helper bounds-checks l4_off.
             if unsafe { bpf_skb_load_bytes(ctx.skb.skb as *const _, l4_off, ext.as_mut_ptr() as *mut _, 2) } < 0 {
                 break;
             }
@@ -449,6 +472,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             ext_steps += 1;
         } else if proto == 44 {
             let mut frag = [0u8; 4];
+            // SAFETY: frag has four writable bytes and a failed skb read exits the walk.
             if unsafe { bpf_skb_load_bytes(ctx.skb.skb as *const _, l4_off, frag.as_mut_ptr() as *mut _, 4) } < 0 {
                 break;
             }
@@ -469,6 +493,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
     let mut tcp_doff_flags = [0u8; 2];
     let mut have_tcp_meta = false;
     let (sport, dport) = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
+        // SAFETY: ports holds both 16-bit ports. The helper validates the packet range.
         let got_ports = unsafe {
             bpf_skb_load_bytes(
                 ctx.skb.skb as *const _,
@@ -478,6 +503,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             ) == 0
         };
         if proto == IPPROTO_TCP && got_ports {
+            // SAFETY: tcp_doff_flags holds two bytes and is used only on successful copy.
             have_tcp_meta = unsafe {
                 bpf_skb_load_bytes(
                     ctx.skb.skb as *const _,
@@ -497,6 +523,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
     };
 
     let opt_flags = match OPT_FLAGS.get_ptr(0) {
+        // SAFETY: A successful OPT_FLAGS[0] lookup returns an initialized u32.
         Some(p) => unsafe { *p },
         None => 0,
     };
@@ -511,6 +538,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
     };
     let (client_prio, client_rate) = if is_v4_mapped && (opt_flags & OPT_SKIP_CLIENT_POLICY) == 0 {
         match CLIENT_POLICY.get_ptr(&client_ip) {
+            // SAFETY: Copy only fields of the checked CLIENT_POLICY entry before any further helper call.
             Some(p) => unsafe {
                 (
                     (*p).priority,
@@ -539,6 +567,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         && tcp_doff >= 20
         && (payload_len as usize) == ext_len + tcp_doff
         && (tcp_doff_flags[1] & 0x17) == 0x10;
+    // SAFETY: The checked GLOBAL_CFG array value contains this u32 priority switch.
     let game_prio_enabled = unsafe { (*cfg_ptr).game_prio_enabled };
     let custom_hit = matches_custom_port(opt_flags, proto, sport, dport);
     let p0_hint = if proto == IPPROTO_TCP {
@@ -549,6 +578,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
     let is_p0 = !is_non_initial_frag
         && game_prio_enabled != 0
         && classify_p0_packet(proto, p0_hint, sport, dport, client_prio, custom_hit);
+    // SAFETY: TcContext wraps the live classifier skb and mark is readable metadata.
     let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
     let is_real_game = !is_non_initial_frag
         && !is_pure_tcp_ack
@@ -558,6 +588,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
 
     // 1. IPv4-mapped IPv6 per-client explicit bandwidth cap.
     let mut ecn_marked = false;
+    // SAFETY: The fixed GLOBAL_CFG slot contains an aligned u64 horizon.
     let burst_horizon_ns = unsafe { (*cfg_ptr).burst_horizon_ns };
     if is_v4_mapped && client_rate > 0 && !is_pure_tcp_ack {
         let cs_ptr = match CLIENT_STATE.get_ptr_mut(&client_ip) {
@@ -568,6 +599,8 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             }
         };
         if let Some(cs_ptr) = cs_ptr {
+            // SAFETY: The checked client entry contains aligned, writable directional clocks.
+            // EDT requires atomic access when multiple CPUs share the same client.
             let verdict = unsafe {
                 if is_download {
                     edt_check_and_advance(
@@ -588,6 +621,8 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
                 }
             };
             if verdict == EDT_DROP {
+                // SAFETY: Both map pointers were checked. GLOBAL_STATS is CPU-local, while
+                // CLIENT_STATE increments require synchronization between CPUs.
                 unsafe {
                     if is_download {
                         (*cs_ptr).dl_dropped += 1;
@@ -601,8 +636,10 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
                 }
                 return TC_ACT_SHOT;
             } else if verdict == EDT_MARK_ECN {
+                // SAFETY: The checked GLOBAL_CFG slot remains valid across skb and clock helpers.
                 if unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv6_ecn(ctx, b1) {
                     ecn_marked = true;
+                    // SAFETY: The skb rewrite leaves the checked per-CPU GLOBAL_STATS pointer valid.
                     unsafe { (*gs_ptr).total_ecn_marked += 1 };
                 }
             }
@@ -610,6 +647,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
     }
 
     if is_p0 {
+        // SAFETY: gs_ptr came from GLOBAL_STATS[0] on this CPU. Only its counter fields are changed.
         unsafe {
             (*gs_ptr).ipv6_pkts += 1;
             (*gs_ptr).ipv6_bytes += pkt_len;
@@ -651,6 +689,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         return TC_ACT_OK;
     }
 
+    // SAFETY: The checked GLOBAL_CFG array element includes both aligned direction rates.
     let mut global_rate = unsafe {
         if is_download {
             (*cfg_ptr).dl_rate_bps
@@ -659,12 +698,14 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         }
     };
     if global_rate > 0 {
+        // SAFETY: The fixed GLOBAL_CLOCK slot contains the aligned last-game timestamp.
         let last_game = unsafe { atomic_load_u64(&mut (*clk_ptr).last_game_ns) };
         let game_active = game_prio_enabled != 0
             && last_game > 0
             && now.saturating_sub(last_game) < GAME_ACTIVE_WINDOW_NS;
         let mut scale_pct: u64 = 100;
         if game_active && !is_media {
+            // SAFETY: The checked GLOBAL_CFG slot contains the reserve percentage field.
             let reserve_cfg = unsafe { (*cfg_ptr).game_reserve_pct };
             let reserve = if reserve_cfg > 50 { 50 } else { reserve_cfg } as u64;
             let extra_low = if client_prio == PRIO_BULK_LOW {
@@ -698,6 +739,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
         let fhash = hash_ipv4_flow(proto, src_fold, dst_fold, sport, dport);
         let flow_verdict = check_flow_edt(fhash, now, pkt_len, flow_rate, eff_horizon);
         if flow_verdict == EDT_DROP {
+            // SAFETY: The checked per-CPU GLOBAL_STATS slot contains both direction counters.
             unsafe {
                 if is_download {
                     (*gs_ptr).total_dl_dropped += 1;
@@ -709,11 +751,15 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             }
             return TC_ACT_SHOT;
         } else if flow_verdict == EDT_MARK_ECN {
+            // SAFETY: The checked GLOBAL_CFG slot remains valid across skb and clock helpers.
             if !ecn_marked && unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv6_ecn(ctx, b1) {
                 ecn_marked = true;
+                // SAFETY: The skb rewrite leaves the checked per-CPU GLOBAL_STATS pointer valid.
                 unsafe { (*gs_ptr).total_ecn_marked += 1 };
             }
         }
+        // SAFETY: GLOBAL_CLOCK[0] provides aligned writable u64 clocks for both directions.
+        // EDT requires atomic access by all CPUs sharing the selected clock.
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
@@ -734,6 +780,7 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             }
         };
         if verdict == EDT_DROP {
+            // SAFETY: The checked per-CPU GLOBAL_STATS slot contains both global drop counters.
             unsafe {
                 if is_download {
                     (*gs_ptr).total_dl_dropped += 1;
@@ -745,12 +792,15 @@ fn handle_ipv6(ctx: &TcContext, is_download: bool) -> i32 {
             }
             return TC_ACT_SHOT;
         } else if verdict == EDT_MARK_ECN {
+            // SAFETY: The checked GLOBAL_CFG slot remains valid across skb and clock helpers.
             if !ecn_marked && unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv6_ecn(ctx, b1) {
+                // SAFETY: The skb rewrite leaves the checked per-CPU GLOBAL_STATS pointer valid.
                 unsafe { (*gs_ptr).total_ecn_marked += 1 };
             }
         }
     }
 
+    // SAFETY: The per-CPU stats lookup succeeded and its slot outlives all skb helper calls.
     unsafe {
         (*gs_ptr).ipv6_pkts += 1;
         (*gs_ptr).ipv6_bytes += pkt_len;
@@ -810,6 +860,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         if data + 38 <= data_end {
             // Zero-copy direct packet access (99.9% of linear skbs): zero helper calls, zero memcpy
             let p = data as *const u8;
+            // SAFETY: data_end covers offsets 0..38 and all reads are single bytes through offset 37.
             unsafe {
                 (
                     *p.add(ETH_HDR_LEN),
@@ -837,6 +888,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         } else {
             let mut hdr = [0u8; 38];
             let loaded_l4 = if skb_len >= 38 {
+                // SAFETY: hdr holds 38 bytes and the helper validates the skb source range.
                 if unsafe {
                     bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 38)
                 } < 0
@@ -845,6 +897,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
                 }
                 true
             } else {
+                // SAFETY: The 34-byte copy fits hdr. Port bytes are ignored on this short path.
                 if unsafe {
                     bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 34)
                 } < 0
@@ -886,16 +939,21 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         None => return TC_ACT_OK,
     };
     if is_local_or_multicast(src_ip) || is_local_or_multicast(dst_ip) {
+        // SAFETY: gs_ptr is the checked CPU-local GLOBAL_STATS slot for this packet.
         unsafe { (*gs_ptr).total_bypassed_local += 1 };
         return TC_ACT_OK;
     }
+    // SAFETY: The successful GLOBAL_CFG[0] lookup covers the aligned LAN address field.
     let lan_ip_be = unsafe { (*cfg_ptr).lan_ip_be };
+    // SAFETY: The fixed GLOBAL_CFG slot also contains the initialized IPv4 mask.
     let lan_mask_be = unsafe { (*cfg_ptr).lan_mask_be };
     if lan_ip_be != 0 && (src_ip == lan_ip_be || dst_ip == lan_ip_be) {
+        // SAFETY: gs_ptr is the checked CPU-local GLOBAL_STATS slot for this packet.
         unsafe { (*gs_ptr).total_bypassed_local += 1 };
         return TC_ACT_OK;
     }
     if lan_mask_be != 0 && (src_ip & lan_mask_be) == (dst_ip & lan_mask_be) {
+        // SAFETY: gs_ptr is the checked CPU-local GLOBAL_STATS slot for this packet.
         unsafe { (*gs_ptr).total_bypassed_local += 1 };
         return TC_ACT_OK;
     }
@@ -903,6 +961,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     let client_ip = if is_download { dst_ip } else { src_ip };
     // Never insert remote WAN / campus IPs into the 512-slot LAN CLIENT_STATE LRU map.
     if lan_mask_be != 0 && (client_ip & lan_mask_be) != (lan_ip_be & lan_mask_be) {
+        // SAFETY: gs_ptr is the checked CPU-local GLOBAL_STATS slot for this packet.
         unsafe { (*gs_ptr).total_bypassed_local += 1 };
         return TC_ACT_OK;
     }
@@ -913,6 +972,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         } else {
             let mut ports = [0u8; 4];
             let l4_off = (ETH_HDR_LEN + ihl) as u32;
+            // SAFETY: The helper checks the computed IPv4 header offset and writes at most four bytes to ports.
             if unsafe {
                 bpf_skb_load_bytes(
                     ctx.skb.skb as *const _,
@@ -934,11 +994,13 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     let pkt_len = skb_len.max(ip_len as u64);
 
     let opt_flags = match OPT_FLAGS.get_ptr(0) {
+        // SAFETY: A successful OPT_FLAGS[0] lookup returns an initialized u32.
         Some(p) => unsafe { *p },
         None => 0,
     };
     let (client_prio, client_rate) = if (opt_flags & OPT_SKIP_CLIENT_POLICY) == 0 {
         match CLIENT_POLICY.get_ptr(&client_ip) {
+            // SAFETY: Copy only fields of the checked CLIENT_POLICY entry before any further helper call.
             Some(p) => unsafe {
                 (
                     (*p).priority,
@@ -954,6 +1016,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     } else {
         (0, 0)
     };
+    // SAFETY: The checked GLOBAL_CFG array element includes both aligned direction rates.
     let mut global_rate = unsafe {
         if is_download {
             (*cfg_ptr).dl_rate_bps
@@ -964,10 +1027,12 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     let (tcp_doff, tcp_flags, have_tcp_meta) = if !is_non_initial_frag && proto == IPPROTO_TCP {
         if data + 48 <= data_end && ihl == 20 {
             let p = data as *const u8;
+            // SAFETY: The linear range check includes bytes 46 and 47 and no skb write invalidated data.
             unsafe { (((*p.add(46) >> 4) as usize) * 4, *p.add(47), true) }
         } else {
             let mut tf = [0u8; 2];
             let off = (ETH_HDR_LEN + ihl + 12) as u32;
+            // SAFETY: tf holds two bytes and the helper validates the TCP offset before copying.
             if unsafe { bpf_skb_load_bytes(ctx.skb.skb as *const _, off, tf.as_mut_ptr() as *mut _, 2) } == 0 {
                 (((tf[0] >> 4) as usize) * 4, tf[1], true)
             } else {
@@ -984,6 +1049,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         && tcp_doff >= 20
         && (ip_len as usize) == ihl + tcp_doff
         && (tcp_flags & 0x17) == 0x10;
+    // SAFETY: The checked GLOBAL_CFG array value contains this u32 priority switch.
     let game_prio_enabled = unsafe { (*cfg_ptr).game_prio_enabled };
     let custom_hit = matches_custom_port(opt_flags, proto, sport, dport);
     let p0_hint = if proto == IPPROTO_TCP {
@@ -994,6 +1060,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     let is_p0 = !is_non_initial_frag
         && game_prio_enabled != 0
         && classify_p0_packet(proto, p0_hint, sport, dport, client_prio, custom_hit);
+    // SAFETY: TcContext wraps the live classifier skb and mark is readable metadata.
     let is_media = !is_p0 && ((unsafe { (*ctx.skb.skb).mark } & SKB_MARK_MEDIA_LIVE) != 0);
     let is_real_game = !is_non_initial_frag
         && !is_pure_tcp_ack
@@ -1001,6 +1068,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
 
     let need_clock = global_rate > 0 || client_rate > 0 || (is_p0 && is_real_game);
     let mut now: u64 = if need_clock {
+        // SAFETY: TC programs may call the monotonic clock helper without pointer arguments.
         unsafe { bpf_ktime_get_ns() }
     } else {
         0
@@ -1010,6 +1078,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         Some(p) => p,
         None => {
             if now == 0 {
+                // SAFETY: TC programs may call the monotonic clock helper without pointer arguments.
                 now = unsafe { bpf_ktime_get_ns() };
             }
             insert_client_state(client_ip, now);
@@ -1023,6 +1092,8 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
     if now != 0 {
         maybe_update_last_now(clk_ptr, now);
     }
+    // SAFETY: The LRU lookup succeeded and no CLIENT_STATE update intervenes.
+    // Concurrent packets can still race on the timestamp.
     unsafe {
         if now != 0 && now.saturating_sub((*cs_ptr).last_seen_ns) >= LAST_SEEN_THROTTLE_NS {
             (*cs_ptr).last_seen_ns = now;
@@ -1031,8 +1102,11 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
 
     // 1. Per-IP explicit bandwidth cap (spares pure TCP ACKs; marks ECN at 75% horizon).
     let mut ecn_marked = false;
+    // SAFETY: The fixed GLOBAL_CFG slot contains an aligned u64 horizon.
     let burst_horizon_ns = unsafe { (*cfg_ptr).burst_horizon_ns };
     if client_rate > 0 && !is_pure_tcp_ack {
+        // SAFETY: The checked client entry contains aligned, writable directional clocks.
+        // EDT requires atomic access when multiple CPUs share the same client.
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
@@ -1053,6 +1127,8 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             }
         };
         if verdict == EDT_DROP {
+            // SAFETY: Both map pointers were checked. GLOBAL_STATS is CPU-local, while
+            // CLIENT_STATE increments require synchronization between CPUs.
             unsafe {
                 if is_download {
                     (*cs_ptr).dl_dropped += 1;
@@ -1066,8 +1142,10 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             }
             return TC_ACT_SHOT;
         } else if verdict == EDT_MARK_ECN {
+            // SAFETY: The checked GLOBAL_CFG slot remains valid across skb and clock helpers.
             if unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv4_ecn(ctx, ver_ihl, tos) {
                 ecn_marked = true;
+                // SAFETY: The skb rewrite leaves the checked per-CPU GLOBAL_STATS pointer valid.
                 unsafe { (*gs_ptr).total_ecn_marked += 1 };
             }
         }
@@ -1075,6 +1153,8 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
 
     // 2. P0 Gaming / Voice / DNS / Pure-ACK fast-lane always bypasses global bulk throttling!
     if is_p0 {
+        // SAFETY: Both CLIENT_STATE and the per-CPU GLOBAL_STATS pointers were checked.
+        // Client counter updates require synchronization across CPUs.
         unsafe {
             if is_download {
                 (*cs_ptr).rx_bytes += pkt_len;
@@ -1124,6 +1204,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
 
     // 3. Global anti-Bufferbloat ceiling (non-P0 traffic only).
     if global_rate > 0 {
+        // SAFETY: The fixed GLOBAL_CLOCK slot contains the aligned last-game timestamp.
         let last_game = unsafe { atomic_load_u64(&mut (*clk_ptr).last_game_ns) };
         let game_active = game_prio_enabled != 0
             && last_game > 0
@@ -1133,6 +1214,7 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             // Live-streaming flows stay outside P0 (zero game micro-jitter) while avoiding
             // bulk rate-squeezes and enjoying 2x EDT horizon so elephant downloads absorb drops first.
         } else if game_active {
+            // SAFETY: The checked GLOBAL_CFG slot contains the reserve percentage field.
             let reserve_cfg = unsafe { (*cfg_ptr).game_reserve_pct };
             let reserve = if reserve_cfg > 50 { 50 } else { reserve_cfg } as u64;
             let extra_low = if client_prio == PRIO_BULK_LOW {
@@ -1160,6 +1242,8 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
         let fhash = hash_ipv4_flow(proto, src_ip, dst_ip, sport, dport);
         let flow_verdict = check_flow_edt(fhash, now, pkt_len, flow_rate, eff_horizon);
         if flow_verdict == EDT_DROP {
+            // SAFETY: Both map pointers were checked. GLOBAL_STATS is CPU-local, while
+            // CLIENT_STATE increments require synchronization between CPUs.
             unsafe {
                 if is_download {
                     (*cs_ptr).dl_dropped += 1;
@@ -1173,12 +1257,16 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             }
             return TC_ACT_SHOT;
         } else if flow_verdict == EDT_MARK_ECN {
+            // SAFETY: The checked GLOBAL_CFG slot remains valid across skb and clock helpers.
             if !ecn_marked && unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv4_ecn(ctx, ver_ihl, tos) {
                 ecn_marked = true;
+                // SAFETY: The skb rewrite leaves the checked per-CPU GLOBAL_STATS pointer valid.
                 unsafe { (*gs_ptr).total_ecn_marked += 1 };
             }
         }
 
+        // SAFETY: GLOBAL_CLOCK[0] provides aligned writable u64 clocks for both directions.
+        // EDT requires atomic access by all CPUs sharing the selected clock.
         let verdict = unsafe {
             if is_download {
                 edt_check_and_advance(
@@ -1199,6 +1287,8 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             }
         };
         if verdict == EDT_DROP {
+            // SAFETY: Both map pointers were checked. GLOBAL_STATS is CPU-local, while
+            // CLIENT_STATE increments require synchronization between CPUs.
             unsafe {
                 if is_download {
                     (*cs_ptr).dl_dropped += 1;
@@ -1212,13 +1302,17 @@ fn handle_ipv4(ctx: &TcContext, is_download: bool) -> i32 {
             }
             return TC_ACT_SHOT;
         } else if verdict == EDT_MARK_ECN {
+            // SAFETY: The checked GLOBAL_CFG slot remains valid across skb and clock helpers.
             if !ecn_marked && unsafe { (*cfg_ptr).ecn_enabled } != 0 && try_mark_ipv4_ecn(ctx, ver_ihl, tos) {
+                // SAFETY: The skb rewrite leaves the checked per-CPU GLOBAL_STATS pointer valid.
                 unsafe { (*gs_ptr).total_ecn_marked += 1 };
             }
         }
     }
 
     // Account forwarded traffic strictly after EDT drop checks.
+    // SAFETY: Both map lookups succeeded. skb writes do not invalidate map storage.
+    // Shared client counters require cross-CPU synchronization.
     unsafe {
         if is_download {
             (*cs_ptr).rx_bytes += pkt_len;
@@ -1277,6 +1371,7 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
         Some(p) => p,
         None => return TC_ACT_OK,
     };
+    // SAFETY: The non-null GLOBAL_CFG array entry includes the enabled field.
     if unsafe { (*cfg_ptr).enabled } == 0 {
         return TC_ACT_OK;
     }
@@ -1285,9 +1380,11 @@ fn handle_packet(ctx: &TcContext, is_download: bool) -> i32 {
     let data_end = ctx.data_end();
     let eth_proto = if data + 14 <= data_end {
         let p = data as *const u8;
+        // SAFETY: The checked linear Ethernet header includes offsets 12 and 13.
         unsafe { u16::from_be_bytes([*p.add(12), *p.add(13)]) }
     } else {
         let mut eth_type = [0u8; 2];
+        // SAFETY: eth_type is a two-byte destination and the helper checks the skb offset.
         if unsafe {
             bpf_skb_load_bytes(
                 ctx.skb.skb as *const _,
