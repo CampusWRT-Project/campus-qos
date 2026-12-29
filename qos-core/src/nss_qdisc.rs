@@ -171,7 +171,11 @@ impl NssQdiscManager {
             hw_prio_active: self.applied_hw_marks.is_some(),
             ..Default::default()
         };
-        if let Some(tree) = self.applied_tree.as_ref().or(self.applied_ppe_tree.as_ref()) {
+        if let Some(tree) = self
+            .applied_tree
+            .as_ref()
+            .or(self.applied_ppe_tree.as_ref())
+        {
             snapshot.qdisc_active = true;
             snapshot.shaper_dev.clone_from(&tree.phys_dev);
             snapshot.lanes = tree.lanes;
@@ -354,16 +358,9 @@ impl NssQdiscManager {
         self.sync_hw_priority_marks(policy, wan_devs, hw_ft);
     }
 
-    fn sync_hw_priority_marks(
-        &mut self,
-        policy: &LoadedPolicy,
-        wan_devs: &[String],
-        hw_ft: bool,
-    ) {
-        let want = policy.nss_qdisc_enabled
-            && policy.global.enabled != 0
-            && hw_ft
-            && !wan_devs.is_empty();
+    fn sync_hw_priority_marks(&mut self, policy: &LoadedPolicy, wan_devs: &[String], hw_ft: bool) {
+        let want =
+            policy.nss_qdisc_enabled && policy.global.enabled != 0 && hw_ft && !wan_devs.is_empty();
         if !want {
             if self.applied_hw_marks.take().is_some() {
                 drop_hw_nft_table();

@@ -257,11 +257,7 @@ br-lan\t0003A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF
         );
         // Non-PPE WAN returns None.
         assert_eq!(
-            resolve_ppe_shaping_port_with(
-                &["eth1".into()],
-                |_| None,
-                |_| Vec::new()
-            ),
+            resolve_ppe_shaping_port_with(&["eth1".into()], |_| None, |_| Vec::new()),
             None
         );
         assert_eq!(resolve_ppe_shaping_port_with(&[], drv, low), None);

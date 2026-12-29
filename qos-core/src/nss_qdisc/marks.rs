@@ -297,7 +297,9 @@ mod tests {
         let nft = render_hw_prio_ruleset(&marks);
         assert!(nft.contains("table inet campusqos_hw"));
         assert!(nft.contains("priority filter + 2;"));
-        let pos_media = nft.find("meta mark & 0x01000000 != 0 meta priority set 0:5").unwrap();
+        let pos_media = nft
+            .find("meta mark & 0x01000000 != 0 meta priority set 0:5")
+            .unwrap();
         let pos_game = nft.find("meta priority set 0:9").unwrap();
         assert!(pos_media < pos_game);
         assert!(!nft.contains("tcp flags & (ack"));
