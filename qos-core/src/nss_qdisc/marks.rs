@@ -6,6 +6,17 @@ use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 
 const NFT_TABLE: &str = "campusqos_nss";
+const HW_NFT_TABLE: &str = "campusqos_hw";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HwPriorityMarks {
+    pub(super) wan_devs: Vec<String>,
+    pub(super) game_prio: bool,
+    pub(super) live_media: bool,
+    pub(super) vip_ips: Vec<Ipv4Addr>,
+    pub(super) custom_udp_ports: Vec<u16>,
+    pub(super) custom_tcp_ports: Vec<u16>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AppliedMarks {
     pub(super) lanes: bool,
@@ -127,6 +138,95 @@ pub(super) fn render_nft_ruleset(m: &AppliedMarks) -> String {
     s
 }
 
+/// Renders `table inet campusqos_hw` at `forward priority filter + 2` (after CampusGuard
+/// `forward_guard` at `filter - 5` and before `forward_offload` at `filter + 5`) so
+/// `qca_ppe_flow_offload` and `mtk_ppe_offload` carry `FLOW_ACTION_PRIORITY` into HW queues.
+pub(super) fn render_hw_prio_ruleset(m: &HwPriorityMarks) -> String {
+    let mut s = String::with_capacity(1024);
+    let _ = writeln!(s, "table inet {HW_NFT_TABLE}");
+    let _ = writeln!(s, "delete table inet {HW_NFT_TABLE}");
+    let _ = writeln!(s, "table inet {HW_NFT_TABLE} {{");
+    let _ = writeln!(s, "    chain forward_prio {{");
+    let _ = writeln!(
+        s,
+        "        type filter hook forward priority filter + 2; policy accept;"
+    );
+
+    let oif_set: String = m
+        .wan_devs
+        .iter()
+        .map(|d| format!("\"{d}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if !oif_set.is_empty() {
+        // Middle strict band (0:5) for CampusGuard-marked live/media CDN flows.
+        if m.live_media {
+            let _ = writeln!(
+                s,
+                "        oifname {{ {oif_set} }} meta mark & 0x01000000 != 0 meta priority set 0:5"
+            );
+        }
+        // Top strict band (0:9, <= PPE_QOS_MAX_PRI=11) for flow-invariant gaming/VIP selectors.
+        if m.game_prio {
+            let _ = writeln!(
+                s,
+                "        oifname {{ {oif_set} }} ip protocol icmp meta priority set 0:9"
+            );
+            let _ = writeln!(
+                s,
+                "        oifname {{ {oif_set} }} ip dscp {{ ef, cs5, cs6 }} meta priority set 0:9"
+            );
+            let mut udp_expr = String::from(
+                "53, 3478-3479, 5000-5500, 7000-9000, 10000-10100, 17000-18000, 20000-22100, 27000-27200",
+            );
+            for &p in &m.custom_udp_ports {
+                if !is_gaming_port(17, p) {
+                    let _ = write!(udp_expr, ", {p}");
+                }
+            }
+            let _ = writeln!(
+                s,
+                "        oifname {{ {oif_set} }} udp dport {{ {udp_expr} }} meta priority set 0:9"
+            );
+            let mut tcp_expr = String::from("2099, 5222, 5223, 8393-8400, 10012, 14000");
+            for &p in &m.custom_tcp_ports {
+                if !is_gaming_port(6, p) {
+                    let _ = write!(tcp_expr, ", {p}");
+                }
+            }
+            let _ = writeln!(
+                s,
+                "        oifname {{ {oif_set} }} tcp dport {{ {tcp_expr} }} meta priority set 0:9"
+            );
+            if !m.vip_ips.is_empty() {
+                let ip_set: String = m
+                    .vip_ips
+                    .iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    s,
+                    "        oifname {{ {oif_set} }} ip saddr {{ {ip_set} }} meta priority set 0:9"
+                );
+            }
+        }
+    }
+
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+pub(super) fn drop_hw_nft_table() {
+    let _ = Command::new("nft")
+        .args(["delete", "table", "inet", HW_NFT_TABLE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 pub(super) fn apply_nft_ruleset(ruleset: &str) -> bool {
     let Ok(mut child) = Command::new("nft")
         .args(["-f", "-"])
@@ -182,5 +282,28 @@ mod tests {
         assert_eq!(nft.matches("14000").count(), 1);
         assert!(nft.contains(", 14001"));
         assert!(nft.contains("ip saddr { 192.168.3.134 } meta priority set 100:0"));
+    }
+
+    #[test]
+    fn renders_hw_ppe_priority_ruleset_before_flowtable_admission() {
+        let marks = HwPriorityMarks {
+            wan_devs: vec!["mdw1".into(), "wan".into()],
+            game_prio: true,
+            live_media: true,
+            vip_ips: vec![Ipv4Addr::new(192, 168, 100, 50)],
+            custom_udp_ports: vec![22000, 31000],
+            custom_tcp_ports: vec![14000, 14002],
+        };
+        let nft = render_hw_prio_ruleset(&marks);
+        assert!(nft.contains("table inet campusqos_hw"));
+        assert!(nft.contains("priority filter + 2;"));
+        let pos_media = nft.find("meta mark & 0x01000000 != 0 meta priority set 0:5").unwrap();
+        let pos_game = nft.find("meta priority set 0:9").unwrap();
+        assert!(pos_media < pos_game);
+        assert!(!nft.contains("tcp flags & (ack"));
+        assert!(!nft.contains(", 22000"));
+        assert!(nft.contains(", 31000"));
+        assert_eq!(nft.matches("14000").count(), 1);
+        assert!(nft.contains(", 14002"));
     }
 }

@@ -488,10 +488,12 @@ impl RateTracker {
         if let Some(nsnap) = nss_qdisc {
             let _ = write!(
                 out,
-                "\"nss_offload\":{{\"ecm_active\":{},\"qdisc_capable\":{},\"qdisc_active\":{},\"shaper_dev\":\"{}\",\"lanes\":{},\"ul_kbit\":{},\"fastlane\":{}}},",
+                "\"nss_offload\":{{\"backend\":\"{}\",\"ecm_active\":{},\"qdisc_capable\":{},\"qdisc_active\":{},\"hw_prio_active\":{},\"shaper_dev\":\"{}\",\"lanes\":{},\"ul_kbit\":{},\"fastlane\":{}}},",
+                nsnap.backend.as_str(),
                 if nsnap.ecm_active { "true" } else { "false" },
                 if nsnap.qdisc_capable { "true" } else { "false" },
                 if nsnap.qdisc_active { "true" } else { "false" },
+                if nsnap.hw_prio_active { "true" } else { "false" },
                 json_esc(&nsnap.shaper_dev),
                 if nsnap.lanes { "true" } else { "false" },
                 nsnap.ul_kbit,

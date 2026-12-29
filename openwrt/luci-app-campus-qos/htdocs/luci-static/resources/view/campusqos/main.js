@@ -704,12 +704,21 @@ return view.extend({
 			if (nss.qdisc_active) {
 				const ulM = (Number(nss.ul_kbit) || 0) / 1000;
 				const ulStr = ulM >= 100 ? ulM.toFixed(0) : (ulM === Math.floor(ulM) ? ulM.toFixed(0) : ulM.toFixed(1));
+				const bkLabel = nss.backend === 'qca_ppe' ? '高通 PPE 硬件队列' : '高通 NSS/ECM';
 				nssPill.style.display = '';
 				nssPill.className = 'cq-pill ok';
 				nssPill.lastChild.textContent = '硬件加速已启用';
-				nssPill.title = '高通 NSS/ECM 硬件加速与整形运行中 · 接口 ' + (nss.shaper_dev || 'eth0') + ' · 实时上行 ↑' + ulStr + 'M（' + (nss.lanes ? 'DSA 双频分道，LAN 不限速' : '物理口直连') + (nss.fastlane ? ' · 游戏快车道已开启' : '') + '）';
+				nssPill.title = bkLabel + ' 硬件加速与整形运行中 · 接口 ' + (nss.shaper_dev || 'eth0') + ' · 实时上行 ↑' + ulStr + 'M（' + (nss.lanes ? 'DSA 双频分道，LAN 不限速' : '物理口直连') + (nss.fastlane ? ' · 游戏快车道已开启' : '') + '）';
 				nssNoteEl.style.display = 'flex';
-				nssNoteEl.textContent = '硬件加速已启用（高通 NSS/ECM）：上方总速率、峰值与曲线按可用的 WAN 计数估算，上行防缓冲膨胀由 ' + (nss.shaper_dev || 'eth0') + ' 硬件树（↑' + ulStr + ' Mbps' + (nss.fastlane ? ' + 游戏快车道' : '') + '）动态接管；稳态流直通硬件，下方单终端表仅记录首包握手与未卸载流量。';
+				nssNoteEl.textContent = '硬件加速已启用（' + bkLabel + '）：上方总速率、峰值与曲线按可用的 WAN 计数估算，上行防缓冲膨胀由 ' + (nss.shaper_dev || 'eth0') + ' 硬件树（↑' + ulStr + ' Mbps' + (nss.fastlane ? ' + 游戏快车道' : '') + '）动态接管；稳态流直通硬件，下方单终端表仅记录首包握手与未卸载流量。';
+			} else if (nss.hw_prio_active) {
+				const bkName = nss.backend === 'mtk_ppe' ? '联发科 MTK PPE' : '高通 PPE';
+				nssPill.style.display = '';
+				nssPill.className = 'cq-pill info';
+				nssPill.lastChild.textContent = bkName + ' 队列映射';
+				nssPill.title = bkName + ' 硬件优先级映射运行中（campusqos_hw 0:9 游戏 / 0:5 媒体）';
+				nssNoteEl.style.display = 'flex';
+				nssNoteEl.textContent = '硬件优先级已启用（' + bkName + '）：游戏/VIP 流（0:9）与直播媒体流（0:5）已在 flowtable 入表前映射至硬件队列；上方总速率按 WAN 计数估算。';
 			} else if (nss.ecm_active) {
 				nssPill.style.display = '';
 				nssPill.className = 'cq-pill info';

@@ -108,6 +108,57 @@ pub(super) fn expand_wan_dev_hierarchy(wan_devs: &[String]) -> Vec<String> {
     all.into_iter().collect()
 }
 
+pub(super) fn netdev_driver_name(dev: &str) -> Option<String> {
+    if !is_valid_dev_token(dev) {
+        return None;
+    }
+    let link = fs::read_link(format!("/sys/class/net/{dev}/device/driver")).ok()?;
+    link.file_name()?.to_str().map(String::from)
+}
+
+pub(super) fn resolve_ppe_shaping_port_with(
+    wan_devs: &[String],
+    mut get_driver: impl FnMut(&str) -> Option<String>,
+    mut get_lowers: impl FnMut(&str) -> Vec<String>,
+) -> Option<String> {
+    if wan_devs.is_empty() {
+        return None;
+    }
+    let mut ppe_ports = BTreeSet::new();
+    let mut current: Vec<String> = wan_devs.to_vec();
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for dev in current {
+            if !is_valid_dev_token(&dev) {
+                return None;
+            }
+            if get_driver(&dev).as_deref() == Some("qca-ppe") {
+                ppe_ports.insert(dev);
+                continue;
+            }
+            let lowers = get_lowers(&dev);
+            if lowers.is_empty() {
+                return None;
+            }
+            next.extend(lowers);
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    if !current.is_empty() || ppe_ports.len() != 1 {
+        return None;
+    }
+    ppe_ports.into_iter().next()
+}
+
+/// Resolves the single Qualcomm `qca-ppe` DSA user port shared by all active WANs
+/// (e.g. `mdw1`/`mdm2` -> `wan`, stopping above the `eth0` EDMA conduit).
+pub(super) fn resolve_ppe_shaping_port(wan_devs: &[String]) -> Option<String> {
+    resolve_ppe_shaping_port_with(wan_devs, netdev_driver_name, sysfs_lowers)
+}
+
 /// Resolves the NSS physical shaping device and whether DSA conduit lanes (`eth0`) are needed.
 pub(super) fn resolve_shaping_point(wan_devs: &[String]) -> Option<(String, bool)> {
     let mut dsa_conduits = BTreeSet::new();
@@ -181,5 +232,38 @@ wg_admin\t00000000\t00000000\t0001\t0\t0\t20\t00000000
 br-lan\t0003A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF
 ";
         assert_eq!(parse_default_route_devs(route), vec!["wan".to_string()]);
+    }
+
+    #[test]
+    fn resolves_shared_qca_ppe_user_port_above_dsa_conduit() {
+        let drv = |d: &str| match d {
+            "wan" | "lan1" => Some("qca-ppe".to_string()),
+            "eth0" => Some("qca-edma".to_string()),
+            _ => None,
+        };
+        let low = |d: &str| match d {
+            "mdw1" | "mdm2" => vec!["wan".to_string()],
+            "wan" | "lan1" => vec!["eth0".to_string()],
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            resolve_ppe_shaping_port_with(&["mdw1".into(), "mdm2".into()], drv, low),
+            Some("wan".to_string())
+        );
+        // Two independent PPE ports must not be shaped asymmetrically.
+        assert_eq!(
+            resolve_ppe_shaping_port_with(&["mdw1".into(), "lan1".into()], drv, low),
+            None
+        );
+        // Non-PPE WAN returns None.
+        assert_eq!(
+            resolve_ppe_shaping_port_with(
+                &["eth1".into()],
+                |_| None,
+                |_| Vec::new()
+            ),
+            None
+        );
+        assert_eq!(resolve_ppe_shaping_port_with(&[], drv, low), None);
     }
 }

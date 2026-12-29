@@ -4,6 +4,120 @@ const NSS_LIMIT_MIN: u32 = 200;
 const NSS_LIMIT_CAP: u32 = 2048;
 const FASTLANE_LIMIT: u32 = 64;
 const MAX_BURST_BYTES: u32 = 131_072;
+const PPE_MIN_BURST_BYTES: u32 = 16_000;
+const PPE_LIMIT_MIN_BYTES: u64 = 65_536;
+const PPE_LIMIT_MAX_BYTES: u64 = 1_048_576;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PpeTreeParams {
+    pub(super) rate_kbit: u64,
+    pub(super) burst: u32,
+    pub(super) limit: u32,
+}
+
+/// Computes `qca_ppe_scheduler` root `tbf` parameters within hardware bucket limits.
+pub(super) fn calc_ppe_params(rate_kbit: u64, base_mtu: u32, burst_ms: u64) -> PpeTreeParams {
+    let min_burst = (base_mtu.max(1500).saturating_mul(2)).max(PPE_MIN_BURST_BYTES) as u64;
+    let raw_burst = rate_kbit
+        .saturating_mul(burst_ms.clamp(5, 200))
+        .saturating_div(8);
+    let burst = raw_burst.clamp(min_burst, MAX_BURST_BYTES as u64) as u32;
+    let limit = rate_kbit
+        .saturating_mul(125)
+        .saturating_mul(100)
+        .saturating_div(1000)
+        .clamp(PPE_LIMIT_MIN_BYTES, PPE_LIMIT_MAX_BYTES) as u32;
+    PpeTreeParams {
+        rate_kbit,
+        burst,
+        limit,
+    }
+}
+
+pub(super) fn build_ppe_root_cmd(phys_dev: &str, p: &PpeTreeParams) -> Vec<String> {
+    vec![
+        "qdisc".into(),
+        "add".into(),
+        "dev".into(),
+        phys_dev.into(),
+        "root".into(),
+        "handle".into(),
+        "1:".into(),
+        "tbf".into(),
+        "rate".into(),
+        format!("{}kbit", p.rate_kbit),
+        "burst".into(),
+        p.burst.to_string(),
+        "limit".into(),
+        p.limit.to_string(),
+    ]
+}
+
+/// Hardware WRED child under `tbf 1:1` (no `ecn` / `nodrop`; within PPE 524KB ceiling).
+pub(super) fn build_ppe_red_cmd(phys_dev: &str) -> Vec<String> {
+    vec![
+        "qdisc".into(),
+        "add".into(),
+        "dev".into(),
+        phys_dev.into(),
+        "parent".into(),
+        "1:1".into(),
+        "handle".into(),
+        "10:".into(),
+        "red".into(),
+        "limit".into(),
+        "196608".into(),
+        "min".into(),
+        "32768".into(),
+        "max".into(),
+        "98304".into(),
+        "avpkt".into(),
+        "1000".into(),
+        "burst".into(),
+        "64".into(),
+        "probability".into(),
+        "0.02".into(),
+    ]
+}
+
+pub(super) fn matches_ppe_root(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.split_whitespace()
+            .take(4)
+            .eq(["qdisc", "tbf", "1:", "root"])
+    })
+}
+
+pub(super) fn remove_ppe_tree(phys_dev: &str) -> bool {
+    if tc_show_qdisc(phys_dev).is_some_and(|out| matches_ppe_root(&out))
+        && run_tc(&["qdisc", "del", "dev", phys_dev, "root", "handle", "1:"])
+    {
+        return true;
+    }
+    eprintln!("[qos-core] cannot verify or remove PPE tbf root on {phys_dev}");
+    false
+}
+
+pub(super) fn apply_and_verify_ppe_tc(phys_dev: &str, p: &PpeTreeParams) -> bool {
+    let root_cmd = build_ppe_root_cmd(phys_dev, p);
+    let root_refs: Vec<_> = root_cmd.iter().map(String::as_str).collect();
+    if !run_tc(&root_refs) {
+        return false;
+    }
+    if !tc_show_qdisc(phys_dev).is_some_and(|out| matches_ppe_root(&out)) {
+        remove_ppe_tree(phys_dev);
+        return false;
+    }
+    // Best-effort WRED child: keep the verified root TBF even if RED is unsupported.
+    let red_cmd = build_ppe_red_cmd(phys_dev);
+    let red_refs: Vec<_> = red_cmd.iter().map(String::as_str).collect();
+    if !run_tc(&red_refs) {
+        eprintln!(
+            "[qos-core] ppe-qdisc: optional WRED child not attached on {phys_dev}; keeping root tbf"
+        );
+    }
+    true
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NssTreeParams {
@@ -279,5 +393,26 @@ mod tests {
         assert_eq!(direct.len(), 2);
         assert!(direct[0].contains(&"nsstbl".to_string()));
         assert!(direct[1].contains(&"set_default".to_string()));
+    }
+
+    #[test]
+    fn calculates_safe_ppe_tbf_and_red_commands() {
+        let p = calc_ppe_params(50_000, 1500, 20);
+        assert_eq!(p.rate_kbit, 50_000);
+        assert_eq!(p.burst, 125_000);
+        assert!(p.limit >= PPE_LIMIT_MIN_BYTES as u32 && p.limit <= PPE_LIMIT_MAX_BYTES as u32);
+
+        let root_cmd = build_ppe_root_cmd("wan", &p);
+        assert!(root_cmd.contains(&"tbf".to_string()));
+        assert!(root_cmd.contains(&"50000kbit".to_string()));
+
+        let red_cmd = build_ppe_red_cmd("wan");
+        assert!(red_cmd.contains(&"red".to_string()));
+        assert!(!red_cmd.contains(&"ecn".to_string()));
+        assert!(!red_cmd.contains(&"nodrop".to_string()));
+
+        assert!(matches_ppe_root("qdisc tbf 1: root refcnt 2 rate 50Mbit"));
+        assert!(!matches_ppe_root("qdisc cake 8001: root"));
+        assert!(!matches_ppe_root("qdisc tbf 2: root"));
     }
 }

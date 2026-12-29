@@ -21,26 +21,53 @@ mod wan;
 
 use crate::mwan_snapshot::MwanSnapshot;
 use marks::{
-    apply_nft_ruleset, drop_nft_table, extract_fastlane_selectors, render_nft_ruleset, AppliedMarks,
+    apply_nft_ruleset, drop_hw_nft_table, drop_nft_table, extract_fastlane_selectors,
+    render_hw_prio_ruleset, render_nft_ruleset, AppliedMarks, HwPriorityMarks,
 };
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 use tc::{
-    apply_and_verify_tc_plan, build_tc_plan, calc_nss_params, remove_tree, root_available,
-    tc_show_qdisc,
+    apply_and_verify_ppe_tc, apply_and_verify_tc_plan, build_tc_plan, calc_nss_params,
+    calc_ppe_params, remove_ppe_tree, remove_tree, root_available, tc_show_qdisc,
 };
-use wan::{discover_wan_devs, expand_wan_dev_hierarchy, resolve_shaping_point};
+use wan::{
+    discover_wan_devs, expand_wan_dev_hierarchy, resolve_ppe_shaping_port, resolve_shaping_point,
+};
 
 use crate::policy::LoadedPolicy;
 
 const SYNC_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
+const HW_SHAPER_MARKER: &str = "/tmp/campus-qos/hw_shaper_active";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HwOffloadBackend {
+    #[default]
+    None,
+    NssEcm,
+    QcaPpe,
+    MtkPpe,
+}
+
+impl HwOffloadBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::NssEcm => "nss_ecm",
+            Self::QcaPpe => "qca_ppe",
+            Self::MtkPpe => "mtk_ppe",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NssQdiscSnapshot {
+    pub backend: HwOffloadBackend,
     pub ecm_active: bool,
     pub qdisc_capable: bool,
     pub qdisc_active: bool,
+    pub hw_prio_active: bool,
     pub shaper_dev: String,
     pub lanes: bool,
     pub ul_kbit: u64,
@@ -107,8 +134,12 @@ impl SyncSchedule {
 
 pub struct NssQdiscManager {
     schedule: SyncSchedule,
+    backend: HwOffloadBackend,
+    hw_flowtable_active: bool,
     applied_tree: Option<AppliedTree>,
+    applied_ppe_tree: Option<AppliedTree>,
     applied_marks: Option<AppliedMarks>,
+    applied_hw_marks: Option<HwPriorityMarks>,
     yielded_external_dev: Option<String>,
     wan_leaf_devs: Vec<String>,
     ecm_active: bool,
@@ -119,8 +150,12 @@ impl NssQdiscManager {
     pub fn new() -> Self {
         Self {
             schedule: SyncSchedule::default(),
+            backend: HwOffloadBackend::None,
+            hw_flowtable_active: false,
             applied_tree: None,
+            applied_ppe_tree: None,
             applied_marks: None,
+            applied_hw_marks: None,
             yielded_external_dev: None,
             wan_leaf_devs: Vec::new(),
             ecm_active: false,
@@ -130,11 +165,13 @@ impl NssQdiscManager {
 
     pub fn snapshot(&self) -> NssQdiscSnapshot {
         let mut snapshot = NssQdiscSnapshot {
+            backend: self.backend,
             ecm_active: self.ecm_active,
             qdisc_capable: self.qdisc_capable,
+            hw_prio_active: self.applied_hw_marks.is_some(),
             ..Default::default()
         };
-        if let Some(tree) = &self.applied_tree {
+        if let Some(tree) = self.applied_tree.as_ref().or(self.applied_ppe_tree.as_ref()) {
             snapshot.qdisc_active = true;
             snapshot.shaper_dev.clone_from(&tree.phys_dev);
             snapshot.lanes = tree.lanes;
@@ -145,11 +182,10 @@ impl NssQdiscManager {
     }
 
     /// Reads aggregate `(dev_sig, rx_bytes, tx_bytes, rx_pkts, tx_pkts)` across the active leaf
-    /// WAN devices (e.g. `mdw1`, `mdm2`) from kernel sysfs counters, which include NSS/ECM
-    /// hardware-accelerated bytes pushed back via `pcpu_stats`. `dev_sig` fingerprints the
-    /// active device set so adding/removing a line resets delta tracking without a false spike.
+    /// WAN devices (e.g. `mdw1`, `mdm2`) from kernel sysfs counters, which include NSS/ECM or
+    /// PPE hardware-accelerated bytes pushed back via `pcpu_stats`.
     pub fn read_wan_traffic_totals(&self) -> Option<(u64, u64, u64, u64, u64)> {
-        if !self.ecm_active || self.wan_leaf_devs.is_empty() {
+        if !(self.ecm_active || self.hw_flowtable_active) || self.wan_leaf_devs.is_empty() {
             return None;
         }
         let mut dev_sig: u64 = 0xcbf29ce484222325;
@@ -186,12 +222,14 @@ impl NssQdiscManager {
         if !self.schedule.due(now, reason) {
             return;
         }
-        let ecm_active = is_ecm_loaded();
-        let qdisc_capable = ecm_active && is_nss_qdisc_loaded();
+        let backend = detect_hw_backend();
+        let hw_ft = is_hw_flowtable_active();
+        let ecm_active = backend == HwOffloadBackend::NssEcm;
+        self.backend = backend;
+        self.hw_flowtable_active = hw_ft;
         self.ecm_active = ecm_active;
-        self.qdisc_capable = qdisc_capable;
 
-        let wan_devs = if ecm_active {
+        let wan_devs = if ecm_active || hw_ft {
             discover_wan_devs(mwan)
         } else {
             Vec::new()
@@ -202,22 +240,175 @@ impl NssQdiscManager {
             mwan.map_or_else(|| wan_devs.clone(), |s| s.healthy_devices.clone())
         };
 
+        match backend {
+            HwOffloadBackend::NssEcm => {
+                self.teardown_ppe_and_hw_marks();
+                self.qdisc_capable = is_nss_qdisc_loaded();
+                self.sync_nss_ecm(policy, now, &wan_devs);
+                if let Some(t) = &self.applied_tree {
+                    write_hw_shaper_marker("nss_ecm", &t.phys_dev, t.ul_kbit);
+                } else {
+                    clear_hw_shaper_marker();
+                }
+            }
+            HwOffloadBackend::QcaPpe => {
+                self.teardown_nss_ecm();
+                self.qdisc_capable = true;
+                self.sync_qca_ppe(policy, now, &wan_devs, hw_ft);
+            }
+            HwOffloadBackend::MtkPpe => {
+                self.teardown_nss_ecm();
+                self.teardown_ppe_tree();
+                clear_hw_shaper_marker();
+                self.qdisc_capable = false;
+                self.sync_hw_priority_marks(policy, &wan_devs, hw_ft);
+            }
+            HwOffloadBackend::None => {
+                self.qdisc_capable = false;
+                self.teardown();
+            }
+        }
+    }
+
+    fn sync_qca_ppe(
+        &mut self,
+        policy: &LoadedPolicy,
+        now: Duration,
+        wan_devs: &[String],
+        hw_ft: bool,
+    ) {
+        let want_base = policy.nss_qdisc_enabled && policy.global.enabled != 0 && hw_ft;
+        if !want_base {
+            self.teardown_ppe_and_hw_marks();
+            return;
+        }
+
         let ul_bps = policy.global.ul_rate_bps;
-        let want_active =
-            policy.nss_qdisc_enabled && policy.global.enabled != 0 && qdisc_capable && ul_bps > 0;
+        if ul_bps > 0 {
+            if let Some(phys_dev) = resolve_ppe_shaping_port(wan_devs) {
+                if self.schedule.ready(now, &phys_dev) {
+                    if self
+                        .applied_ppe_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.phys_dev != phys_dev)
+                    {
+                        self.teardown_ppe_tree();
+                    }
+                    if self.applied_ppe_tree.is_none()
+                        && !tc_show_qdisc(&phys_dev).is_some_and(|q| root_available(&q))
+                    {
+                        if self.yielded_external_dev.as_deref() != Some(phys_dev.as_str()) {
+                            eprintln!(
+                                "[qos-core] ppe-qdisc: external root qdisc on {phys_dev}; yielding"
+                            );
+                            self.yielded_external_dev = Some(phys_dev);
+                        }
+                        clear_hw_shaper_marker();
+                    } else {
+                        self.yielded_external_dev = None;
+                        let ul_kbit = bps_to_kbit(ul_bps);
+                        let game_prio = policy.global.game_prio_enabled != 0;
+                        let burst_ms = (policy.global.burst_horizon_ns / 1_000_000).clamp(5, 200);
+                        let want_tree = AppliedTree {
+                            phys_dev: phys_dev.clone(),
+                            lanes: false,
+                            ul_kbit,
+                            game_prio,
+                            burst_ms,
+                        };
+                        if self.applied_ppe_tree.as_ref() != Some(&want_tree) {
+                            if let Some(prev) = self.applied_ppe_tree.take() {
+                                remove_ppe_tree(&prev.phys_dev);
+                            }
+                            let base_mtu = read_iface_mtu(
+                                wan_devs.first().map(|s| s.as_str()).unwrap_or(&phys_dev),
+                            );
+                            let params = calc_ppe_params(ul_kbit, base_mtu, burst_ms);
+                            if apply_and_verify_ppe_tc(&phys_dev, &params) {
+                                eprintln!(
+                                    "[qos-core] ppe-qdisc: installed tbf+red on {phys_dev} (ul={ul_kbit}kbit, burst={}B, limit={}B)",
+                                    params.burst, params.limit
+                                );
+                                write_hw_shaper_marker("qca_ppe", &phys_dev, ul_kbit);
+                                self.applied_ppe_tree = Some(want_tree);
+                            } else {
+                                eprintln!(
+                                    "[qos-core] ppe-qdisc: failed to install tbf on {phys_dev} (retrying in {}s)",
+                                    FAILURE_BACKOFF.as_secs()
+                                );
+                                clear_hw_shaper_marker();
+                                self.schedule.failed(now, phys_dev);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.teardown_ppe_tree();
+                clear_hw_shaper_marker();
+            }
+        } else {
+            self.teardown_ppe_tree();
+            clear_hw_shaper_marker();
+        }
+
+        self.sync_hw_priority_marks(policy, wan_devs, hw_ft);
+    }
+
+    fn sync_hw_priority_marks(
+        &mut self,
+        policy: &LoadedPolicy,
+        wan_devs: &[String],
+        hw_ft: bool,
+    ) {
+        let want = policy.nss_qdisc_enabled
+            && policy.global.enabled != 0
+            && hw_ft
+            && !wan_devs.is_empty();
+        if !want {
+            if self.applied_hw_marks.take().is_some() {
+                drop_hw_nft_table();
+            }
+            return;
+        }
+        let (vip_ips, custom_udp_ports, custom_tcp_ports) =
+            extract_fastlane_selectors(&policy.clients, &policy.custom_ports);
+        let want_marks = HwPriorityMarks {
+            wan_devs: expand_wan_dev_hierarchy(wan_devs),
+            game_prio: policy.global.game_prio_enabled != 0,
+            live_media: true,
+            vip_ips,
+            custom_udp_ports,
+            custom_tcp_ports,
+        };
+        if self.applied_hw_marks.as_ref() == Some(&want_marks) {
+            return;
+        }
+        if apply_nft_ruleset(&render_hw_prio_ruleset(&want_marks)) {
+            self.applied_hw_marks = Some(want_marks);
+        } else {
+            eprintln!("[qos-core] hw-prio: failed to apply table inet campusqos_hw");
+        }
+    }
+
+    fn sync_nss_ecm(&mut self, policy: &LoadedPolicy, now: Duration, wan_devs: &[String]) {
+        let ul_bps = policy.global.ul_rate_bps;
+        let want_active = policy.nss_qdisc_enabled
+            && policy.global.enabled != 0
+            && self.qdisc_capable
+            && ul_bps > 0;
 
         if !want_active {
             if self.applied_tree.is_some() || self.applied_marks.is_some() {
-                self.teardown();
+                self.teardown_nss_ecm();
             }
             return;
         }
 
-        let Some((phys_dev, lanes)) = resolve_shaping_point(&wan_devs) else {
+        let Some((phys_dev, lanes)) = resolve_shaping_point(wan_devs) else {
             // Multiple independent non-DSA physical WANs without a shared conduit:
             // leave unshaped rather than shaping only one port asymmetrically.
             if self.applied_tree.is_some() || self.applied_marks.is_some() {
-                self.teardown();
+                self.teardown_nss_ecm();
             }
             return;
         };
@@ -324,8 +515,7 @@ impl NssQdiscManager {
         }
     }
 
-    /// Safe teardown order: drop nft lane marks -> evict ECM qos_tag flows -> delete root qdisc.
-    pub fn teardown(&mut self) {
+    fn teardown_nss_ecm(&mut self) {
         if self.applied_marks.is_some() {
             drop_nft_table();
             self.applied_marks = None;
@@ -340,6 +530,31 @@ impl NssQdiscManager {
             }
         }
     }
+
+    fn teardown_ppe_tree(&mut self) {
+        if let Some(prev) = self.applied_ppe_tree.take() {
+            if remove_ppe_tree(&prev.phys_dev) {
+                eprintln!(
+                    "[qos-core] ppe-qdisc: removed hardware shaper on {}",
+                    prev.phys_dev
+                );
+            }
+        }
+    }
+
+    fn teardown_ppe_and_hw_marks(&mut self) {
+        if self.applied_hw_marks.take().is_some() {
+            drop_hw_nft_table();
+        }
+        self.teardown_ppe_tree();
+        clear_hw_shaper_marker();
+    }
+
+    /// Safe teardown order: drop nft lane marks -> evict ECM qos_tag flows -> delete root qdisc.
+    pub fn teardown(&mut self) {
+        self.teardown_nss_ecm();
+        self.teardown_ppe_and_hw_marks();
+    }
 }
 
 impl Drop for NssQdiscManager {
@@ -348,8 +563,49 @@ impl Drop for NssQdiscManager {
     }
 }
 
-fn is_ecm_loaded() -> bool {
-    Path::new("/sys/module/ecm").exists()
+fn detect_hw_backend() -> HwOffloadBackend {
+    if Path::new("/sys/module/ecm").exists() {
+        return HwOffloadBackend::NssEcm;
+    }
+    if let Ok(entries) = fs::read_dir("/sys/kernel/debug") {
+        let mut has_mtk = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            let p = entry.path();
+            if p.join("l3_interface").exists()
+                && p.join("queues").exists()
+                && p.join("drop_code").exists()
+            {
+                return HwOffloadBackend::QcaPpe;
+            }
+            if name_s.starts_with("ppe") && p.join("entries").exists() {
+                has_mtk = true;
+            }
+        }
+        if has_mtk {
+            return HwOffloadBackend::MtkPpe;
+        }
+    }
+    HwOffloadBackend::None
+}
+
+fn is_hw_flowtable_active() -> bool {
+    fs::read_to_string("/tmp/campusguard/effective_offload")
+        .is_ok_and(|s| s.trim() == "selective_hw")
+}
+
+fn write_hw_shaper_marker(backend: &str, dev: &str, ul_kbit: u64) {
+    let content = format!("{backend}:{dev}:{ul_kbit}\n");
+    if fs::read_to_string(HW_SHAPER_MARKER).ok().as_deref() == Some(content.as_str()) {
+        return;
+    }
+    let _ = fs::create_dir_all("/tmp/campus-qos");
+    let _ = fs::write(HW_SHAPER_MARKER, content);
+}
+
+fn clear_hw_shaper_marker() {
+    let _ = fs::remove_file(HW_SHAPER_MARKER);
 }
 
 fn is_nss_qdisc_loaded() -> bool {
