@@ -6,6 +6,7 @@ let commits = 0, guards = 0, generation = 0;
 let failure = '';
 let status = null, leases = '', locked = false;
 let receipt = null;
+let mw_receipt = null, probe = null;
 let managed = false;
 function request_id() { return managed ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' : 'req' + generation; }
 function reload_id() { return sprintf('%032d', generation); }
@@ -14,11 +15,21 @@ function open(path, mode, perm) {
 }
 
 function stat(file) { return mw ? { size: 1024, mtime: time() } : null; }
+function sleep(ms) {
+	assert(ms === 15 && probe.ticks == 1 && !probe.sleeps);
+	probe.sleeps++;
+}
 function readfile(file) {
 	if (file == '/tmp/dhcp.leases') return leases;
-	if (file == '/proc/uptime') return '120.00 45.70';
+	if (file == '/proc/uptime') {
+		if (!probe) return '120.00 45.70';
+		probe.ticks++;
+		return probe.sleeps ? probe.retry : '120.00 45.70';
+	}
+	if (probe && index(file, '_stats.json') >= 0) probe.reads++;
 	if (file == '/proc/sys/kernel/random/boot_id') return 'boot';
 	if (file == '/tmp/campus-qos/receipt.json') return sprintf('%J', receipt);
+	if (file == '/tmp/campus-mwan/receipt.json') return sprintf('%J', mw_receipt);
 	if (index(file, 'mwan_stats') >= 0) return sprintf('%J', mw);
 	if (index(file, 'policy.conf') >= 0) return 'request_id=' + request_id() + '\n' +
 		(managed ? 'operation_id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nreload_id=' + reload_id() + '\n' : '');
@@ -230,4 +241,44 @@ assert(methods.set_client_priority.call({args:{ip,priority:'gaming',lease_epoch:
 leases = '1 aa:bb:cc:dd:ee:ff ' + ip + ' host *';
 assert(!lease_matches(ip,old) && commits == saved);
 print('summary_v2 redaction, no arguments, true zero vs null/stale, ECN evidence, job quota, lease replacement PASS\n');
+
+for (let stamps in [[-1, 1, 2], [2, 1, 3], [1, 3, 2], [null, 1, 2], [1, '1', 2], [1, 1, 2.5]])
+	assert(observed_ms(stamps) === null);
+status.reason = 'ok';
+mw = { schema_version: 2, producer: 'campus-mwan', role: 'main', instance_start_ms: 1,
+	boot_id: 'boot', instance_id: status.instance_id, seq: 1, valid_for_ms: 5000,
+	applied_generation: 1, operation_id: 'op', validity: { topology: true, capacity: true },
+	enabled: true, mode: 'weighted', global: { healthy_wans: 2, configured_wans: 2 },
+	wans: map(['wan1', 'wan2'], (dev) => ({ dev, enabled: true, up: true,
+		accept_new: true, route_ready: true, maturity: 'mature' })) };
+mw_receipt = { ready: true, boot_id: mw.boot_id, instance_id: mw.instance_id,
+	applied_generation: mw.applied_generation, operation_id: mw.operation_id };
+for (let sample in clockCases) {
+	for (let view in ['stats', 'summary_v2', 'caps']) {
+		const caps = view == 'caps';
+		const record = caps ? mw : status;
+		record.monotonic_ms = 120000 - (sample.age ?? 0);
+		record.published_ms = 120000 + sample.lead;
+		probe = { ticks: 0, sleeps: 0, reads: 0, retry: sample.retry ?? '120.01 45.70' };
+		const result = caps ? methods.stats.call({ args: { include_cap_state: 1 } }) : methods[view].call();
+		const valid = sample.reason == 'ok';
+		if (caps) {
+			assert(result.cap_state.lines == (valid ? 2 : 1));
+		} else {
+			assert(result.running === valid && result.reason == sample.reason);
+			if (valid) assert(result.age_ms == sample.sleeps * 10);
+		}
+		// The capacity call reads MWAN first, then the independent QoS record.
+		assert(probe.reads == (caps ? 2 : 1) && probe.sleeps == sample.sleeps);
+		assert(probe.ticks == probe.reads + sample.sleeps);
+		probe = null;
+		status.monotonic_ms = status.published_ms = 120000;
+	}
+	print('snapshot clock ', sprintf('%J', sample), '\n');
+}
+mw.monotonic_ms = mw.published_ms = 120000;
+assert(weighted_paths().verified);
+mw_receipt.ready = false;
+assert(weighted_paths() === null);
+print('snapshot clock tests PASS\n');
 print('rpc tests PASS\n');

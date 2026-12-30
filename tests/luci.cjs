@@ -114,10 +114,23 @@ console.log('LuCI JSON', JSON.stringify(payloads));
 // declarations, validators, UCI updates and reload checks execute in ucode.
 const fixture = readFileSync(path.join(__dirname, 'rpc.uc'), 'utf8');
 const [setup, checks] = fixture.split('// RPC UNDER TEST');
+// Milliseconds relative to the first uptime read. Run each case through
+// stats, summary_v2 and the weighted two-WAN capacity view.
+const clockCases = [
+  { lead: 0, sleeps: 0, reason: 'ok' },
+  ...Array.from({ length: 9 }, (_, i) => ({ lead: i + 1, sleeps: 1, reason: 'ok' })),
+  { lead: 10, sleeps: 0, reason: 'unknown' },
+  { lead: 100, sleeps: 0, reason: 'unknown' },
+  { lead: 1, sleeps: 1, retry: '120.00 45.70', reason: 'unknown' },
+  { lead: 9, sleeps: 1, retry: '', reason: 'unknown' },
+  { lead: 0, sleeps: 0, age: 5000, reason: 'stale' },
+  { lead: 1, sleeps: 1, age: 4990, reason: 'stale' },
+];
 const source = backend
     .replace("import { readfile, popen, access, stat, open } from 'fs';", "import { popen } from 'fs';")
     .replace("import { cursor } from 'uci';", setup)
-    .replace("return { 'luci.campusqos': methods };", 'const payloads = ' + JSON.stringify(payloads) + ';\n' + checks);
+    .replace("return { 'luci.campusqos': methods };",
+        `const payloads = ${JSON.stringify(payloads)};\nconst clockCases = ${JSON.stringify(clockCases)};\n` + checks);
 const options = { input: source, encoding: 'utf8' };
 const result = process.platform === 'win32' && process.env.UCODE_WSL
     ? spawnSync('wsl.exe', ['--exec', process.env.UCODE_WSL, '-'], options)
@@ -129,6 +142,7 @@ assert.equal(result.status, 0);
 const summary = result.stdout.split('\n').find(line => line.startsWith('summary_v2 {'));
 assert.ok(summary, 'expected the live summary_v2 response');
 assert.equal(JSON.parse(summary.slice('summary_v2 '.length)).schema_version, 2);
+assert.match(result.stdout, /snapshot clock tests PASS/);
 assert.match(result.stdout, /rpc tests PASS/);
 
 // Exercise the actual modal's apply button as well as its data helpers.

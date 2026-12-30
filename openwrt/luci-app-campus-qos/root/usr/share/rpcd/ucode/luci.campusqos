@@ -59,16 +59,32 @@ function boot_ms() {
 	return parts ? +parts[1] * 1000 + +parts[2] * 10 : null;
 }
 
+// /proc/uptime floors CLOCK_BOOTTIME to 10 ms. Retry only the clock, once,
+// for a sub-tick lead on the same ordered snapshot.
+function observed_ms(stamps) {
+	let latest = 0;
+	for (let stamp in stamps) {
+		if (type(stamp) != 'int' || stamp < latest) return null;
+		latest = stamp;
+	}
+	let now = boot_ms();
+	if (now == null) return null;
+	if (latest > now) {
+		if (latest - now >= 10) return null;
+		sleep(15);
+		now = boot_ms();
+	}
+	return now != null && latest <= now ? now : null;
+}
+
 function fresh(data, producer, ttl) {
-	const now = boot_ms();
-	if (now == null || data?.schema_version !== 2 || data.producer !== producer || data.role !== 'main' ||
+	if (data?.schema_version !== 2 || data.producer !== producer || data.role !== 'main' ||
 	    data.boot_id !== trim(readfile('/proc/sys/kernel/random/boot_id', 64) ?? '') ||
 	    type(data.instance_id) != 'string' || !match(data.instance_id, /^[a-f0-9]{32}$/) ||
 	    type(data.seq) != 'int' || data.seq <= 0 || data.seq > 4294967295 ||
-	    type(data.instance_start_ms) != 'int' || type(data.monotonic_ms) != 'int' || type(data.published_ms) != 'int' ||
-	    data.instance_start_ms < 0 || data.instance_start_ms > data.monotonic_ms ||
-	    data.monotonic_ms > data.published_ms || data.published_ms > now ||
 	    type(data.valid_for_ms) != 'int' || data.valid_for_ms <= 0) return null;
+	const now = observed_ms([data.instance_start_ms, data.monotonic_ms, data.published_ms]);
+	if (now == null) return null;
 	const age = now - data.monotonic_ms;
 	return { age, stale: age >= min(ttl, data.valid_for_ms) };
 }
