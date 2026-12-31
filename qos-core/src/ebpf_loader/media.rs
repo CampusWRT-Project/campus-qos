@@ -15,6 +15,26 @@ pub struct Mirror {
     deadline: u64,
 }
 impl Mirror {
+    // Renewal of the same live membership is not a change of lane meaning.
+    pub fn lane(&self, now: u64) -> (Option<String>, u64) {
+        if self.generation == 0 || now >= self.deadline {
+            return (None, 0);
+        }
+        let mut keys = Vec::new();
+        let mut until = self.deadline;
+        for (&ip, e) in &self.entries {
+            let end = e.expires_boot_ns / 1_000_000;
+            // The cached selector no longer describes a complete live set
+            // once any member expires. Wait for a fresh mirror projection.
+            if end <= now {
+                return (None, 0);
+            }
+            keys.push(ip);
+            until = until.min(end);
+        }
+        keys.sort_unstable();
+        (Some(records::digest(&format!("{keys:?}"))), until)
+    }
     pub fn status(&self, now: u64) -> (Option<u32>, &'static str) {
         if self.generation == 0 {
             return (None, "unknown");
@@ -181,6 +201,8 @@ mod tests {
             let m = reader.parse(&v.to_string(), &op, 2, now).unwrap();
             let k = u32::from_ne_bytes([203, 0, 113, 10]);
             assert_eq!(m.entries[&k].expires_boot_ns, 4_600_000_000);
+            assert_eq!(m.lane(now).0.is_some(), now < 4600);
+            assert_eq!(m.lane(now).1, if now < 4600 { 4600 } else { 0 });
             assert_eq!(
                 m.status(now).1,
                 if now < 4600 { "partial" } else { "stale" }

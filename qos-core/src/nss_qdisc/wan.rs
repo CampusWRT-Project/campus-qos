@@ -46,158 +46,329 @@ pub(super) fn discover_wan_devs(snapshot: Option<&MwanSnapshot>) -> Vec<String> 
     Vec::new()
 }
 
-fn sysfs_lowers(dev: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(format!("/sys/class/net/{dev}")) {
-        for e in entries.flatten() {
-            if let Some(name) = e.file_name().to_str() {
-                if let Some(lower) = name.strip_prefix("lower_") {
-                    if is_valid_dev_token(lower) {
-                        out.push(lower.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if out.is_empty() && dev.starts_with("pppoe-") {
-        if let Ok(pppoe) = fs::read_to_string("/proc/net/pppoe") {
-            // Best-effort match: /proc/net/pppoe lists Id Address Device
-            for line in pppoe.lines().skip(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if let Some(&under) = cols.get(2) {
-                    if is_valid_dev_token(under) && !out.iter().any(|x| x == under) {
-                        out.push(under.to_string());
-                    }
-                }
-            }
-        }
-    }
-    out
+use std::collections::BTreeMap;
+
+const NODE_LIMIT: usize = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Node {
+    index: u32,
+    mtu: u32,
+    driver: Option<String>,
+    lowers: BTreeSet<String>,
+    conduit: bool,
+    bridge: bool,
+    session: Option<(u16, String)>,
 }
 
-/// Expands WAN devices with any non-bridge, non-conduit lower devices (e.g. `mdw1` -> `wan`,
-/// `mdw3` -> `lan4`) so both virtual multi-dial interfaces and parent WAN ports match `oifname`.
-pub(super) fn expand_wan_dev_hierarchy(wan_devs: &[String]) -> Vec<String> {
-    let mut all = BTreeSet::new();
-    let mut queue: Vec<String> = wan_devs.to_vec();
-    let mut depth = 0;
-    while !queue.is_empty() && depth < 4 {
-        let mut next = Vec::new();
-        for d in queue {
-            if !is_valid_dev_token(&d) {
-                continue;
-            }
-            if Path::new(&format!("/sys/class/net/{d}/dsa/tagging")).exists()
-                || Path::new(&format!("/sys/class/net/{d}/bridge")).exists()
+// /proc/net/pppoe identifies a parent, not the ppp netdev. A single row on
+// some other port is never a substitute for a kernel-proven lower edge.
+fn session(rows: &str, lower: &str) -> Option<(u16, String)> {
+    let mut found = None;
+    for row in rows.lines().skip(1) {
+        let mut fields = row.split_whitespace();
+        let id = u16::from_str_radix(fields.next()?, 16).ok()?;
+        let mac = fields.next()?;
+        let dev = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        if dev == lower {
+            if id == 0
+                || found.is_some()
+                || mac.len() != 17
+                || mac.split(':').count() != 6
+                || !mac
+                    .split(':')
+                    .all(|part| part.len() == 2 && u8::from_str_radix(part, 16).is_ok())
             {
-                continue;
-            }
-            if all.insert(d.clone()) {
-                for l in sysfs_lowers(&d) {
-                    if !Path::new(&format!("/sys/class/net/{l}/dsa/tagging")).exists()
-                        && !Path::new(&format!("/sys/class/net/{l}/bridge")).exists()
-                    {
-                        next.push(l);
-                    }
-                }
-            }
-        }
-        queue = next;
-        depth += 1;
-    }
-    all.into_iter().collect()
-}
-
-fn netdev_driver_name(dev: &str) -> Option<String> {
-    if !is_valid_dev_token(dev) {
-        return None;
-    }
-    let link = fs::read_link(format!("/sys/class/net/{dev}/device/driver")).ok()?;
-    link.file_name()?.to_str().map(String::from)
-}
-
-fn resolve_ppe_shaping_port_with(
-    wan_devs: &[String],
-    mut get_driver: impl FnMut(&str) -> Option<String>,
-    mut get_lowers: impl FnMut(&str) -> Vec<String>,
-) -> Option<String> {
-    if wan_devs.is_empty() {
-        return None;
-    }
-    let mut ppe_ports = BTreeSet::new();
-    let mut current: BTreeSet<_> = wan_devs.iter().cloned().collect();
-    for _ in 0..4 {
-        let mut next = BTreeSet::new();
-        for dev in current {
-            if !is_valid_dev_token(&dev) {
                 return None;
             }
-            if get_driver(&dev).as_deref() == Some("qca-ppe") {
-                ppe_ports.insert(dev);
-                continue;
-            }
-            let lowers = get_lowers(&dev);
-            if lowers.is_empty() || (dev.starts_with("pppoe-") && lowers.len() != 1) {
-                return None;
-            }
-            next.extend(lowers);
-        }
-        current = next;
-        if current.is_empty() {
-            break;
+            found = Some((id, mac.into()));
         }
     }
-    if !current.is_empty() || ppe_ports.len() != 1 {
+    found
+}
+
+fn read_node(dev: &str) -> Option<Node> {
+    let path = Path::new("/sys/class/net").join(dev);
+    let number = |name: &str| {
+        fs::read_to_string(path.join(name))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    };
+    let index = number("ifindex")?;
+    let mtu = number("mtu")?;
+    if index == 0 || mtu == 0 {
         return None;
     }
-    ppe_ports.into_iter().next()
-}
-
-/// Resolves the single Qualcomm `qca-ppe` DSA user port shared by all active WANs
-/// (e.g. `mdw1`/`mdm2` -> `wan`, stopping above the `eth0` EDMA conduit).
-pub(super) fn resolve_ppe_shaping_port(wan_devs: &[String]) -> Option<String> {
-    resolve_ppe_shaping_port_with(wan_devs, netdev_driver_name, sysfs_lowers)
-}
-
-/// Resolves the NSS physical shaping device and whether DSA conduit lanes (`eth0`) are needed.
-pub(super) fn resolve_shaping_point(wan_devs: &[String]) -> Option<(String, bool)> {
-    let mut dsa_conduits = BTreeSet::new();
-    let mut leaf_devs = BTreeSet::new();
-
-    let mut current = wan_devs.to_vec();
-    for _ in 0..4 {
-        let mut next = BTreeSet::new();
-        for dev in current {
-            if Path::new(&format!("/sys/class/net/{dev}/dsa/tagging")).exists() {
-                dsa_conduits.insert(dev);
-                continue;
-            }
-            let lowers = sysfs_lowers(&dev);
-            if dev.starts_with("pppoe-") && lowers.len() != 1 {
+    let mut lowers = BTreeSet::<String>::new();
+    for item in fs::read_dir(&path).ok()? {
+        let item = item.ok()?;
+        let name = item.file_name();
+        if let Some(lower) = name.to_str()?.strip_prefix("lower_") {
+            if !is_valid_dev_token(lower)
+                || lowers.len() >= NODE_LIMIT
+                || fs::canonicalize(item.path()).ok()?
+                    != fs::canonicalize(Path::new("/sys/class/net").join(lower)).ok()?
+            {
                 return None;
             }
-            if lowers.is_empty() {
-                leaf_devs.insert(dev);
+            lowers.insert(lower.into());
+        }
+    }
+    let driver = match fs::read_link(path.join("device/driver")) {
+        Ok(link) => Some(link.file_name()?.to_str()?.to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let session = if dev.starts_with("pppoe-") || number("type")? == 512 {
+        if lowers.len() != 1 {
+            return None;
+        }
+        Some(session(
+            &fs::read_to_string("/proc/net/pppoe").ok()?,
+            lowers.first()?,
+        )?)
+    } else {
+        None
+    };
+    if number("ifindex")? != index {
+        return None;
+    }
+    Some(Node {
+        index,
+        mtu,
+        driver,
+        lowers,
+        session,
+        conduit: path.join("dsa/tagging").try_exists().ok()?,
+        bridge: path.join("bridge").try_exists().ok()?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Graph {
+    roots: BTreeSet<String>,
+    nodes: BTreeMap<String, Node>,
+}
+
+impl Graph {
+    pub fn read(roots: &[String]) -> Option<Self> {
+        Self::build(roots, read_node)
+    }
+    fn build(roots: &[String], mut read: impl FnMut(&str) -> Option<Node>) -> Option<Self> {
+        if roots.is_empty() || roots.len() > NODE_LIMIT {
+            return None;
+        }
+        let mut graph = Self {
+            roots: roots.iter().cloned().collect(),
+            nodes: BTreeMap::new(),
+        };
+        let mut todo: Vec<_> = graph.roots.iter().cloned().collect();
+        let mut indices = BTreeSet::new();
+        while let Some(dev) = todo.pop() {
+            if graph.nodes.contains_key(&dev) {
+                continue;
+            }
+            if !is_valid_dev_token(&dev) || graph.nodes.len() >= NODE_LIMIT {
+                return None;
+            }
+            let node = read(&dev)?;
+            if !indices.insert(node.index)
+                || node.index == 0
+                || node.mtu == 0
+                || (dev.starts_with("pppoe-") && (node.session.is_none() || node.lowers.len() != 1))
+            {
+                return None;
+            }
+            todo.extend(
+                node.lowers
+                    .iter()
+                    .filter(|v| !todo.contains(v))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            if todo.len() > NODE_LIMIT {
+                return None;
+            }
+            graph.nodes.insert(dev, node);
+        }
+        // Memoize the longest path, including paths through shared conduits.
+        let mut heights = BTreeMap::new();
+        for root in &graph.roots {
+            graph.height(root, 0, &mut heights)?;
+        }
+        Some(graph)
+    }
+
+    fn height<'a>(
+        &'a self,
+        dev: &'a str,
+        depth: usize,
+        seen: &mut BTreeMap<&'a str, Option<usize>>,
+    ) -> Option<usize> {
+        if depth > 4 {
+            return None;
+        }
+        if let Some(h) = seen.get(dev) {
+            return (*h).filter(|v| v + depth <= 4);
+        }
+        seen.insert(dev, None);
+        let mut h = 0;
+        for lower in &self.nodes.get(dev)?.lowers {
+            h = h.max(1 + self.height(lower, depth + 1, seen)?);
+        }
+        seen.insert(dev, Some(h));
+        Some(h)
+    }
+    pub fn covers(&self, roots: &[String]) -> bool {
+        self.roots == roots.iter().cloned().collect()
+    }
+    pub fn unchanged(&self) -> bool {
+        self.nodes
+            .iter()
+            .all(|(name, n)| read_node(name).as_ref() == Some(n))
+    }
+    pub fn marks(&self) -> Vec<String> {
+        let mut pending = self.roots.clone();
+        let mut out = BTreeSet::new();
+        while let Some(dev) = pending.pop_first() {
+            let Some(n) = self.nodes.get(&dev) else {
+                return Vec::new();
+            };
+            if !n.conduit && !n.bridge && out.insert(dev) {
+                pending.extend(n.lowers.iter().cloned());
+            }
+        }
+        out.into_iter().collect()
+    }
+    pub fn mtu(&self) -> Option<u32> {
+        super::shared_mtu(
+            self.roots
+                .iter()
+                .map(|root| self.nodes.get(root).map(|n| n.mtu)),
+        )
+    }
+    pub fn shaping(&self, backend: super::HwOffloadBackend) -> Option<(String, bool)> {
+        let ppe = backend == super::HwOffloadBackend::QcaPpe;
+        let mut pending = self.roots.clone();
+        let mut ports = BTreeSet::new();
+        while let Some(dev) = pending.pop_first() {
+            let n = self.nodes.get(&dev)?;
+            if n.bridge {
+                return None;
+            }
+            if (ppe && n.driver.as_deref() == Some("qca-ppe"))
+                || (!ppe && (n.conduit || n.lowers.is_empty()))
+            {
+                ports.insert((dev, n.conduit));
             } else {
-                next.extend(lowers);
+                if n.lowers.is_empty() {
+                    return None;
+                }
+                pending.extend(n.lowers.iter().cloned());
             }
         }
-        current = next.into_iter().collect();
-        if current.is_empty() {
-            break;
+        if ports.len() != 1 {
+            return None;
         }
+        ports.pop_first()
     }
-    // An incomplete walk cannot prove all WANs share one shaping point.
-    if !current.is_empty() {
-        return None;
+}
+
+#[cfg(test)]
+fn resolve_ppe_shaping_port_with(
+    roots: &[String],
+    mut driver: impl FnMut(&str) -> Option<String>,
+    mut lowers: impl FnMut(&str) -> Vec<String>,
+) -> Option<String> {
+    let mut index = 0;
+    Graph::build(roots, |dev| {
+        index += 1;
+        Some(Node {
+            index,
+            mtu: 1500,
+            driver: driver(dev),
+            lowers: lowers(dev).into_iter().collect(),
+            ..Default::default()
+        })
+    })?
+    .shaping(super::HwOffloadBackend::QcaPpe)
+    .map(|v| v.0)
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires fresh network namespace with sysfs mounted"]
+    fn vlan_identity() {
+        use std::process::Command;
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        let ip = |args: &str| {
+            assert!(Command::new("ip")
+                .args(args.split_whitespace())
+                .status()
+                .unwrap()
+                .success())
+        };
+        ip("link add edge type dummy");
+        let stack = || {
+            ip("link add link edge name middle type vlan id 123");
+            ip("link add link middle name dial type vlan id 124");
+        };
+        stack();
+        let roots = ["dial".to_string()];
+        let graph = Graph::read(&roots).unwrap();
+        assert!(graph.unchanged());
+        assert_eq!(graph.nodes.len(), 3);
+        ip("link del dial");
+        ip("link del middle");
+        stack();
+        let next = Graph::read(&roots).unwrap();
+        assert!(next.unchanged() && !graph.unchanged());
+        assert_eq!(graph.nodes["edge"].index, next.nodes["edge"].index);
+        assert_ne!(graph.nodes["middle"].index, next.nodes["middle"].index);
+        println!(
+            "VLAN middle {} → {}, leaf {} unchanged",
+            graph.nodes["middle"].index, next.nodes["middle"].index, graph.nodes["edge"].index
+        );
     }
-    if dsa_conduits.len() == 1 && leaf_devs.is_empty() {
-        return Some((dsa_conduits.into_iter().next()?, true));
+    #[test]
+    fn complete_graph_only() {
+        let build = |roots: &[String], edges: usize, middle: u32, tail: Option<&str>| {
+            Graph::build(roots, |name| {
+                let i: usize = name.strip_prefix('d')?.parse().ok()?;
+                let lower = if i < edges {
+                    Some(format!("d{}", i + 1))
+                } else {
+                    tail.map(String::from)
+                };
+                Some(Node {
+                    index: if i == 2 { middle } else { 10 + i as u32 },
+                    mtu: 1500,
+                    lowers: lower.into_iter().collect(),
+                    ..Default::default()
+                })
+            })
+        };
+        let roots = ["d0".into(), "d1".into()];
+        let a = build(&roots, 4, 50, None).unwrap();
+        assert_eq!(a, build(&["d1".into(), "d0".into()], 4, 50, None).unwrap());
+        assert_ne!(a, build(&roots, 4, 51, None).unwrap());
+        assert!(build(&roots, 5, 50, None).is_none());
+        assert!(build(&roots, 2, 50, Some("d1")).is_none());
+        assert!(Graph::build(&roots, |_| None).is_none());
+        let row = "Id Address Device\n0001 00:11:22:33:44:55 eth1";
+        assert_eq!(session(row, "eth0"), None);
+        assert_eq!(session(row, "eth1").unwrap().0, 1);
     }
-    if dsa_conduits.is_empty() && leaf_devs.len() == 1 {
-        return Some((leaf_devs.into_iter().next()?, false));
-    }
-    None
 }
 
 #[cfg(test)]

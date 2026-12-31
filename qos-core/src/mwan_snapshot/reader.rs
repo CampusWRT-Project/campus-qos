@@ -14,13 +14,49 @@ pub struct Reader {
     misses: u8,
 }
 struct Seen {
-    instance: String,
+    epoch: Epoch,
+    boot: String,
+    operation: String,
+    owner: u32,
     start: u64,
-    sample: u64,
     published: u64,
+    interval: u64,
     seq: u32,
-    generation: u32,
     hash: String,
+}
+
+impl Seen {
+    fn gap_from(&self, old: &Self) -> Option<bool> {
+        let (previous, current) = (&old.epoch, &self.epoch);
+        if self.boot != old.boot || current.sampled < previous.sampled {
+            return None;
+        }
+        if previous.instance != current.instance {
+            return (self.start > old.start).then_some(true);
+        }
+        let steps = self.seq.checked_sub(old.seq)?;
+        if self.start != old.start
+            || self.published < old.published
+            || current.generation < previous.generation
+            || (steps == 0 && self.hash != old.hash)
+        {
+            return None;
+        }
+        // Several publications can fit in one controller tick. Bound total
+        // jitter to half a producer tick so a missing tick stays visible.
+        let elapsed = current.sampled - previous.sampled;
+        let expected = u64::from(steps) * self.interval;
+        Some(
+            self.interval != old.interval
+                || self.operation != old.operation
+                || self.owner != old.owner
+                || current.generation != previous.generation
+                || current.topology != previous.topology
+                || current.membership != previous.membership
+                || current.selected != previous.selected
+                || elapsed.abs_diff(expected) > self.interval / 2,
+        )
+    }
 }
 
 impl Reader {
@@ -85,10 +121,11 @@ impl Reader {
     }
     fn v2(&mut self, v: &Value, raw: &str, boot: &str, now: u64) -> Option<MwanSnapshot> {
         let id = v["instance_id"].as_str()?;
+        let operation = v["operation_id"].as_str()?;
         let seq = number(&v["seq"])?;
         let generation = number(&v["applied_generation"])?;
         let topology = number(&v["topology_generation"])?;
-        number(&v["owner_generation"])?;
+        let owner = number(&v["owner_generation"])?;
         let start = v["instance_start_ms"].as_u64()?;
         let sample = v["monotonic_ms"].as_u64()?;
         let published = v["published_ms"].as_u64()?;
@@ -100,7 +137,7 @@ impl Reader {
             || v["role"] != "main"
             || v["boot_id"] != boot
             || !valid_id(id)
-            || !valid_id(v["operation_id"].as_str()?)
+            || !valid_id(operation)
             || seq == 0
             || valid == 0
             || interval == 0
@@ -114,41 +151,38 @@ impl Reader {
         {
             return None;
         }
-        let hash = records::digest(raw);
-        let mut gap = false;
-        if let Some(old) = &self.seen {
-            if old.instance == id {
-                if old.start != start
-                    || seq < old.seq
-                    || sample < old.sample
-                    || published < old.published
-                    || generation < old.generation
-                    || (seq == old.seq && hash != old.hash)
-                {
-                    return None;
-                }
-                gap = seq != old.seq
-                    && (seq - old.seq != 1
-                        || !(interval / 2..=2 * interval).contains(&(sample - old.sample)));
-            } else if start <= old.start || sample < old.sample {
-                return None;
-            }
-        }
         // Apply existing row/count/device checks without consulting wall time for v2.
         let mut projection = v.clone();
         projection["ts"] = 0.into();
         let mut s = MwanSnapshot::parse(&projection.to_string(), 0, Duration::ZERO)?;
         let cap = capacity(v, s.mode)?;
         s.healthy_devices = cap.leaves;
-        s.epoch = Some(Epoch {
+        let epoch = Epoch {
             instance: id.into(),
             generation,
             topology,
             membership: cap.membership,
+            selected: cap.selected,
             sampled: sample,
             deadline: sample + valid,
-            gap,
-        });
+            // An unchanged file can stall well before its absolute expiry.
+            gap: age > interval + interval / 2,
+        };
+        let mut current = Seen {
+            epoch,
+            boot: boot.into(),
+            operation: operation.into(),
+            owner,
+            start,
+            published,
+            interval,
+            seq,
+            hash: records::digest(raw),
+        };
+        if let Some(old) = &self.seen {
+            current.epoch.gap |= current.gap_from(old)?;
+        }
+        s.epoch = Some(current.epoch.clone());
         s.reason = if age >= valid {
             "stale"
         } else if s.healthy_wans == 0 {
@@ -161,15 +195,7 @@ impl Reader {
         if s.reason == "ok" {
             s.capacity = cap.rates;
         }
-        self.seen = Some(Seen {
-            instance: id.into(),
-            start,
-            sample,
-            published,
-            seq,
-            generation,
-            hash,
-        });
+        self.seen = Some(current);
         Some(s)
     }
 }
@@ -200,6 +226,7 @@ fn identity(v: &Value) -> Option<String> {
     (!s.is_empty() && s.len() <= 64).then(|| s.to_owned())
 }
 struct Capacity {
+    selected: Option<(u32, u32, String, u32)>,
     membership: String,
     rates: Option<(u64, u64)>,
     leaves: Vec<String>,
@@ -216,7 +243,13 @@ fn capacity(v: &Value, mode: &str) -> Option<Capacity> {
             return None;
         }
     }
-    let selected = number(&v["local_out"]["slot"]).or_else(|| number(&v["selected_slot"]));
+    let local = &v["local_out"];
+    let selected = if v.get("local_out").is_some() {
+        number(&local["slot"])
+    } else {
+        number(&v["selected_slot"])
+    };
+    let mut path = None;
     let mut slots = HashSet::new();
     let mut lines = HashSet::new();
     let mut counters = HashMap::new();
@@ -260,6 +293,15 @@ fn capacity(v: &Value, mode: &str) -> Option<Capacity> {
         if row["maturity"] != "mature" && row["maturity"] != true && row["maturity"] != "ready" {
             continue;
         }
+        if Some(slot) == selected
+            && local["ifindex"] == row["ifindex"]
+            && local["path_epoch"] == epoch
+            && local.get("dev").is_none_or(|v| v == dev)
+            && super::valid_dev(dev)
+            && v.get("selected_slot").is_none_or(|v| v == slot)
+        {
+            path = Some((slot, epoch, dev.to_owned(), number(&row["ifindex"])?));
+        }
         let Some(group) = identity(&row["group_id"]) else {
             complete = false;
             continue;
@@ -293,6 +335,7 @@ fn capacity(v: &Value, mode: &str) -> Option<Capacity> {
     })?;
     members.sort_unstable();
     Some(Capacity {
+        selected: path,
         membership: records::digest(&serde_json::to_string(&members).ok()?),
         rates: (complete && dl != 0 && ul != 0).then_some((dl, ul)),
         leaves,
@@ -320,6 +363,113 @@ mod tests {
     }
     fn parse(reader: &mut Reader, v: &Value, now: u64) -> Option<MwanSnapshot> {
         reader.v2(v, &v.to_string(), "boot", now)
+    }
+
+    fn advance(v: &mut Value, steps: u32, elapsed: u64) {
+        let sample = v["monotonic_ms"].as_u64().unwrap() + elapsed;
+        v["seq"] = json!(number(&v["seq"]).unwrap() + steps);
+        v["monotonic_ms"] = json!(sample);
+        v["published_ms"] = json!(sample + 20);
+    }
+
+    fn gap(reader: &mut Reader, v: &Value) -> bool {
+        let s = parse(reader, v, v["published_ms"].as_u64().unwrap()).unwrap();
+        assert_eq!(s.reason, "ok");
+        s.epoch.unwrap().gap
+    }
+
+    #[test]
+    fn controller_accepts_matching_producer_ticks() {
+        for interval in [200, 1000] {
+            let mut reader = Reader::default();
+            let mut v = fixture();
+            v["interval_ms"] = json!(interval);
+            v["valid_for_ms"] = json!(1000);
+            v["local_out"] = json!({"slot":0,"ifindex":1,"path_epoch":1});
+            assert!(!gap(&mut reader, &v));
+            for _ in 0..10 {
+                advance(&mut v, 1000 / interval, 1000);
+                assert!(!gap(&mut reader, &v));
+            }
+            println!("{interval} ms: 10/10 continuous controller reads");
+        }
+    }
+
+    #[test]
+    fn jitter_is_bounded_across_the_whole_read() {
+        let mut reader = Reader::default();
+        let mut v = fixture();
+        v["interval_ms"] = json!(200);
+        assert!(!gap(&mut reader, &v));
+        assert!(!gap(&mut reader, &v));
+        assert!(parse(&mut reader, &v, 2301).unwrap().epoch.unwrap().gap);
+        for (steps, elapsed, expected) in [
+            (4, 805, false),
+            (6, 1190, false),
+            (5, 1100, false),
+            (5, 1101, true),
+            (4, 1000, true),
+            (6, 1000, true),
+            (1, 1000, true),
+            (5, 1000, false),
+        ] {
+            advance(&mut v, steps, elapsed);
+            assert_eq!(gap(&mut reader, &v), expected, "{steps} in {elapsed} ms");
+        }
+    }
+
+    #[test]
+    fn matching_ticks_cannot_bridge_identity_or_path_changes() {
+        let mut v = fixture();
+        v["interval_ms"] = json!(200);
+        v["local_out"] = json!({"slot":0,"ifindex":1,"path_epoch":1});
+        for key in [
+            "instance_id",
+            "operation_id",
+            "owner_generation",
+            "applied_generation",
+            "topology_generation",
+            "selected_slot",
+            "path_epoch",
+        ] {
+            let mut reader = Reader::default();
+            assert!(!gap(&mut reader, &v));
+            let mut next = v.clone();
+            advance(&mut next, 5, 1000);
+            match key {
+                "instance_id" => {
+                    next[key] = json!("d".repeat(32));
+                    next["instance_start_ms"] = json!(2500);
+                }
+                "operation_id" => next[key] = json!("b".repeat(32)),
+                "selected_slot" => {
+                    next[key] = json!(1);
+                    next["local_out"] = json!({"slot":1,"ifindex":2,"path_epoch":1});
+                }
+                "path_epoch" => {
+                    next["local_out"][key] = json!(2);
+                    next["wans"][0][key] = json!(2);
+                }
+                _ => next[key] = json!(21),
+            }
+            assert!(gap(&mut reader, &next), "{key}");
+            advance(&mut next, 5, 1000);
+            assert!(!gap(&mut reader, &next), "{key} recovery");
+        }
+    }
+
+    #[test]
+    fn selected_path_is_independent_of_weighted_membership() {
+        let mut v = fixture();
+        assert!(capacity(&v, "weighted").unwrap().selected.is_none());
+        v["local_out"] = json!({"slot":0,"ifindex":1,"path_epoch":1});
+        let a = capacity(&v, "weighted").unwrap();
+        v["local_out"] = json!({"slot":1,"ifindex":2,"path_epoch":1});
+        let b = capacity(&v, "weighted").unwrap();
+        assert_eq!(a.membership, b.membership);
+        assert_ne!(a.selected, b.selected);
+        v["local_out"]["path_epoch"] = json!(2);
+        assert!(capacity(&v, "weighted").unwrap().selected.is_none());
     }
     #[test]
     fn p1_capacity_groups_and_fallback() {

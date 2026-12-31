@@ -2,12 +2,12 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def run(*argv):
@@ -28,7 +28,7 @@ def wait_for(check):
 
 def owned(pid, field):
     rows = [p.read_text() for p in Path(f"/proc/{pid}/fdinfo").glob("*")]
-    return {int(i) for row in rows for i in re.findall(rf"^{field}:\s+(\d+)$", row, re.M)}
+    return {int(i) for row in rows for i in re.findall(rf"^{field}:\s+(\d+)$", row, re.MULTILINE)}
 
 
 def hooks(direction, index):
@@ -108,9 +108,10 @@ def probe(daemon, folder, baseline):
             run("bpftool", "map", "update", "id", target, "key", *key, "value", *value)
         previous = receipt()["desired_generation"]
         os.kill(pid, 1)
-        wait_for(lambda: receipt()["desired_generation"] > previous and receipt()["phase"] == "failed")
+        wait_for(lambda prior=previous: receipt()["desired_generation"] > prior
+                 and receipt()["phase"] == "failed")
         assert receipt()["applied_generation"] == 1 and not receipt()["ready"]
-        wait_for(lambda: active()[0] > generation)
+        wait_for(lambda prior=generation: active()[0] > prior)
         assert active()[1] != bank
         assert bpf("map", "dump", "id", maps[f"{name}_{active()[1]}"]) == before
         print(name, offset, "detected and restored through verified bank switch")
@@ -142,21 +143,21 @@ def integration(pid, folder, policy):
     root.mkdir(mode=0o700)
     boot = stats()["boot_id"]
     now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
-    common = dict(boot_id=boot, instance_id="e" * 32, role="main", operation_id="f" * 32,
-                  applied_generation=101, owner_generation=5, topology_generation=10)
+    common = {"boot_id": boot, "instance_id": "e" * 32, "role": "main", "operation_id": "f" * 32,
+              "applied_generation": 101, "owner_generation": 5, "topology_generation": 10}
     publish(root / "receipt.json", dict(common, schema_version=1, owner="campus-mwan",
                                        phase="applied", ready=True))
-    wans = [dict(slot=i, line_id=str(i), ifindex=10+i, path_epoch=2, dev=f"wan{i}",
-                 enabled=True, up=True, route_ready=True, accept_new=True, retain_existing=True,
-                 maturity="mature", group_id=i//2, counter_id=i,
-                 dl_Bps=125000*d, ul_Bps=125000*u)
+    wans = [{"slot": i, "line_id": str(i), "ifindex": 10+i, "path_epoch": 2, "dev": f"wan{i}",
+             "enabled": True, "up": True, "route_ready": True, "accept_new": True, "retain_existing": True,
+             "maturity": "mature", "group_id": i//2, "counter_id": i,
+             "dl_Bps": 125000*d, "ul_Bps": 125000*u}
             for i, (d, u) in enumerate([(100, 10), (100, 10), (30, 5)])]
     snapshot = dict(common, schema_version=2, producer="campus-mwan", instance_start_ms=now-1000,
                     monotonic_ms=now, published_ms=now, seq=1, interval_ms=1000, valid_for_ms=10000,
-                    enabled=True, mode="weighted", validity=dict(topology=True, capacity=True),
-                    wans=wans, groups=[dict(group_id=i, dl_Bps=d*125000, ul_Bps=u*125000)
+                    enabled=True, mode="weighted", validity={"topology": True, "capacity": True},
+                    wans=wans, groups=[{"group_id": i, "dl_Bps": d*125000, "ul_Bps": u*125000}
                                        for i, (d, u) in enumerate([(100, 10), (30, 5)])])
-    snapshot["global"] = dict(healthy_wans=3, configured_wans=3)
+    snapshot["global"] = {"healthy_wans": 3, "configured_wans": 3}
     publish(root / "mwan_stats.json", snapshot)
     policy.write_text("request_id=" + "c"*32 + "\nmwan_sync=1\ndl_mbps=100\nul_mbps=10\n")
     os.kill(pid, 1)
@@ -173,7 +174,7 @@ def integration(pid, folder, policy):
         print("MWAN", expected, s["config"]["dl_rate_bps"], "B/s; upstream sample null")
     root = folder.parent / "campuswrt"
     root.mkdir(mode=0o700)
-    budget = dict(schema_version=1, boot_id=boot, tier_mib=256, reserve_kib=32768, pressure="critical")
+    budget = {"schema_version": 1, "boot_id": boot, "tier_mib": 256, "reserve_kib": 32768, "pressure": "critical"}
     publish(root / "budget.json", budget)
     s = next_tick()
     assert s["pressure"] == "critical" and not s["clients_valid"]
@@ -190,8 +191,8 @@ def integration(pid, folder, policy):
     print("critical preserved cap 12500000 B/s, deferred reload applied after 10 good ticks")
 
     # The Guard counter may be behind the existing standalone counter.
-    operation = dict(schema_version=1, boot_id=boot, request_id="1"*32, operation_id="2"*32,
-                     base_generation=0, desired_generation=1, owner_generation=0, topology_generation=0)
+    operation = {"schema_version": 1, "boot_id": boot, "request_id": "1"*32, "operation_id": "2"*32,
+                 "base_generation": 0, "desired_generation": 1, "owner_generation": 0, "topology_generation": 0}
     publish(root / "operation.json", operation)
     for _ in range(2):
         header = run(sys.argv[1], "--policy-identity")
@@ -199,21 +200,22 @@ def integration(pid, folder, policy):
         identity = dict(line.split("=", 1) for line in header.splitlines())
         token = identity["reload_id"]
         check = [sys.argv[1], "--check-receipt", policy, token]
-        assert subprocess.run(check, timeout=5).returncode == 1, "old receipt accepted"
+        assert subprocess.run(check, timeout=5, check=False).returncode == 1, "old receipt accepted"
         os.kill(pid, 1)
-        wait_for(lambda: subprocess.run(check, timeout=5).returncode == 0)
+        wait_for(lambda cmd=check: subprocess.run(cmd, timeout=5, check=False).returncode == 0)
         receipt = json.loads((folder / "receipt.json").read_text())
         assert all(receipt[k] == v for k, v in operation.items())
         assert receipt["reload_id"] == token and receipt["applied_generation"] == 1
-        wait_for(lambda: stats().get("reload_id") == token)
+        wait_for(lambda expected=token: stats().get("reload_id") == expected)
     print("managed generation 1, zero owner/topology, same-operation reload rejects stale receipt")
 
     guard = folder.parent / "campusguard"
     guard.mkdir(mode=0o700)
-    claim = dict(decision="cpu_required", state="verified", ecn_policy="qos_managed",
-                 effective_ecn_owner="campus-qos", clear_ecn_effective=False, conflict=False)
+    claim = {"decision": "cpu_required", "state": "verified", "ecn_policy": "qos_managed",
+             "effective_ecn_owner": "campus-qos", "clear_ecn_effective": False, "conflict": False}
     index = int(Path("/sys/class/net/brtest/ifindex").read_text())
-    scopes = [dict(claim, ifindex=index, family=family, direction=direction, backend="cpu")
+    scopes = [dict(claim, ifindex=index, family=family, direction=direction, backend="cpu",
+                   rules_generation=operation["desired_generation"], path_epoch=operation["topology_generation"])
               for family in (4, 6) for direction in ("up", "down")]
     now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
     admission = dict(operation, **claim, scopes=scopes, qos_instance_id=receipt["instance_id"],
@@ -243,7 +245,10 @@ def main():
     os.umask(0o077)
     folder = Path("/tmp/campus-qos")
     folder.mkdir(mode=0o700)
-    run("ip", "link", "add", "brtest", "type", "dummy")
+    # bpftool link show walks system-wide TCX IDs, resolving ifindices
+    # against the caller's namespace. Keep duplicate-hook detection intact
+    # when another isolated daemon also owns the usual ifindex 2.
+    run("ip", "link", "add", "name", "brtest", "index", str(10000 + os.getpid()), "type", "dummy")
     run("ip", "link", "set", "brtest", "up")
     print(os.uname().release, run("grep", "CapEff", "/proc/self/status"))
     policy = folder / "policy.conf"

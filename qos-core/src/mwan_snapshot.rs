@@ -30,6 +30,7 @@ pub struct Epoch {
     pub generation: u32,
     pub topology: u32,
     pub membership: String,
+    pub selected: Option<(u32, u32, String, u32)>,
     pub sampled: u64,
     pub deadline: u64,
     pub gap: bool,

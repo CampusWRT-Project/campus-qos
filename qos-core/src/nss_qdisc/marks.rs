@@ -1,4 +1,6 @@
+mod readback;
 use qos_common::{is_gaming_port, ClientPolicy, PRIO_GAMING_VIP};
+use readback::{ownership, Ownership};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -116,7 +118,7 @@ fn render_table(
     emit: impl FnOnce(&mut String, &str),
 ) -> String {
     let mut rules = format!(
-        "table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n    chain {chain} {{\n        type filter hook forward priority {priority}; policy accept;\n"
+        "table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n    comment \"campus-qos/v1\"\n    chain {chain} {{\n        type filter hook forward priority {priority}; policy accept;\n"
     );
     if !devices.is_empty() {
         let names = devices
@@ -183,7 +185,27 @@ pub(super) fn render_hw_prio_ruleset(m: &HwPriorityMarks) -> String {
     )
 }
 
+pub(super) fn verified(rules: &str) -> bool {
+    readback::verified(rules)
+}
+
 pub(super) fn apply_nft_ruleset(ruleset: &str) -> bool {
+    let Some(table) = readback::table_name(ruleset) else {
+        return false;
+    };
+    let script;
+    let input = match ownership(table) {
+        Ownership::Unknown => return false,
+        Ownership::Ours => ruleset,
+        Ownership::Absent => {
+            // Exclusive create also refuses a foreign writer racing our lookup.
+            let Some(body) = ruleset.splitn(3, '\n').nth(2) else {
+                return false;
+            };
+            script = format!("create {body}");
+            &script
+        }
+    };
     let Ok(mut child) = Command::new("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -196,9 +218,9 @@ pub(super) fn apply_nft_ruleset(ruleset: &str) -> bool {
     let written = child
         .stdin
         .take()
-        .is_some_and(|mut stdin| stdin.write_all(ruleset.as_bytes()).is_ok());
+        .is_some_and(|mut stdin| stdin.write_all(input.as_bytes()).is_ok());
     // Always reap the child, including on EPIPE. Dropping stdin delivers EOF.
-    child.wait().is_ok_and(|st| st.success()) && written
+    child.wait().is_ok_and(|st| st.success()) && written && verified(ruleset)
 }
 
 pub(super) fn drop_nft_table() -> bool {
@@ -210,6 +232,11 @@ pub(super) fn drop_hw_nft_table() -> bool {
 }
 
 fn drop_table(table: &str) -> bool {
+    match ownership(table) {
+        Ownership::Absent => return true,
+        Ownership::Unknown => return false,
+        Ownership::Ours => {}
+    }
     if !Command::new("nft")
         .args(["delete", "table", "inet", table])
         .stdout(Stdio::null())
@@ -275,5 +302,108 @@ mod tests {
         assert!(nft.contains(", 31000"));
         assert_eq!(nft.matches("14000").count(), 1);
         assert!(nft.contains(", 14002"));
+    }
+}
+
+#[cfg(test)]
+mod kernel {
+    use super::*;
+
+    fn command(cmd: &str, args: &[&str]) -> String {
+        let out = Command::new(cmd).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires disposable network and mount namespaces"]
+    fn live_lane_drift() {
+        assert_ne!(
+            std::fs::read_link("/proc/1/ns/net").unwrap(),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        command("ip", &["link", "add", "wan", "type", "dummy"]);
+        command(
+            "tc",
+            &[
+                "qdisc", "add", "dev", "wan", "root", "handle", "1:", "tbf", "rate", "20mbit",
+                "burst", "32kb", "limit", "64kb",
+            ],
+        );
+        let tbf = || command("tc", &["-d", "qdisc", "show", "dev", "wan"]);
+        let before = tbf();
+        let marks = HwPriorityMarks {
+            wan_devs: vec!["wan".into(), "mdw1".into()],
+            game_prio: true,
+            live_media: true,
+            vip_ips: vec![Ipv4Addr::new(192, 0, 2, 1)],
+            custom_udp_ports: vec![3001],
+            custom_tcp_ports: vec![3002],
+        };
+        let rules = render_hw_prio_ruleset(&marks);
+        assert!(apply_nft_ruleset(&rules));
+        assert!(verified(&rules));
+        command("nft", &["delete", "table", "inet", HW_NFT_TABLE]);
+        assert!(!verified(&rules));
+        assert_eq!(before, tbf());
+        assert!(apply_nft_ruleset(&rules));
+        let mut lines: Vec<_> = rules.lines().collect();
+        lines.swap(6, 7);
+        let reordered = lines.join("\n") + "\n";
+        assert!(apply_nft_ruleset(&reordered));
+        assert!(!verified(&rules));
+        assert_eq!(before, tbf());
+        assert!(drop_hw_nft_table());
+        use crate::nss_qdisc::{Graph, HwOffloadBackend, NssQdiscManager};
+        let mut manager = NssQdiscManager::new();
+        let graph = Graph::read(&["wan".to_string()]).unwrap();
+        let policy = crate::policy::LoadedPolicy::default();
+        let install = |m: &mut NssQdiscManager| {
+            m.ppe.sync(
+                &policy,
+                HwOffloadBackend::MtkPpe,
+                &graph,
+                std::time::Duration::ZERO,
+                &mut m.schedule,
+            )
+        };
+        manager.bind_media(Some("members-a".into()), u64::MAX, 1);
+        assert_eq!(install(&mut manager), Ok(false));
+        let initial = manager.snapshot();
+        assert!(initial.hw_prio_active);
+        manager.bind_media(Some("members-a".into()), u64::MAX, 2);
+        assert_eq!(install(&mut manager), Ok(false));
+        assert_eq!(manager.snapshot().lane_epoch, initial.lane_epoch);
+        manager.bind_media(Some("members-b".into()), u64::MAX, 3);
+        assert!(manager.snapshot().lane_epoch > initial.lane_epoch);
+        manager.bind_media(None, 0, 4);
+        assert!(!manager.snapshot().hw_prio_active);
+        manager.bind_media(Some("members-b".into()), u64::MAX, 5);
+        command("nft", &["delete", "table", "inet", HW_NFT_TABLE]);
+        assert!(!manager.ppe.check_marks() && !manager.snapshot().hw_prio_active);
+        assert_eq!(install(&mut manager), Ok(false));
+        assert!(manager.snapshot().hw_prio_active);
+        manager.ppe.teardown().unwrap();
+        assert_eq!(before, tbf());
+        command("nft", &["add", "table", "inet", HW_NFT_TABLE]);
+        assert!(!apply_nft_ruleset(&rules));
+        assert!(!drop_hw_nft_table());
+        command("nft", &["list", "table", "inet", HW_NFT_TABLE]);
+        let nss = render_nft_ruleset(&AppliedMarks {
+            lanes: true,
+            wan_devs: vec!["wan".into()],
+            game_prio: true,
+            vip_ips: vec![],
+            custom_udp_ports: vec![],
+            custom_tcp_ports: vec![],
+        });
+        assert!(apply_nft_ruleset(&nss));
+        assert!(verified(&nss));
+        assert_eq!(before, tbf());
+        println!("one read detects deletion and priority reorder, foreign name preserved, NSS verified, unchanged {before}");
     }
 }

@@ -145,8 +145,14 @@ pub fn compute_cpu_loads(prev: &HashMap<usize, CpuTimes>, curr: &[CpuTimes]) -> 
         if let Some(p) = prev.get(&c.cpu_id) {
             let dt = c.total.saturating_sub(p.total);
             if dt > 0 {
-                let db = c.busy.saturating_sub(p.busy);
-                let ds = c.softirq.saturating_sub(p.softirq);
+                let (Some(db), Some(ds)) =
+                    (c.busy.checked_sub(p.busy), c.softirq.checked_sub(p.softirq))
+                else {
+                    continue;
+                };
+                if db > dt || ds > db {
+                    continue;
+                }
                 loads.push(CpuLoad {
                     cpu_id: c.cpu_id,
                     busy_pct: (db as f64 * 100.0) / (dt as f64),

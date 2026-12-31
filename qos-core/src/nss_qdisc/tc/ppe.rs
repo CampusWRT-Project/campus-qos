@@ -126,6 +126,7 @@ pub(in crate::nss_qdisc) struct Tree {
     pub(in crate::nss_qdisc) params: PpeTreeParams,
     identity: Identity,
     saved: String,
+    pressure: super::Pressure,
 }
 
 impl Tree {
@@ -145,7 +146,10 @@ impl Tree {
         if !run_tc(&build_ppe_red_cmd(dev)) {
             eprintln!("[qos-core] optional PPE WRED unavailable on {dev}, retaining TBF");
         }
-        let saved = fingerprint(&tc_show_qdisc(dev)?, params.rate_kbit)?;
+        let text = tc_show_qdisc(dev)?;
+        let saved = fingerprint(&text, params.rate_kbit)?;
+        let mut pressure = super::Pressure::default();
+        pressure.update(dev, identity.index, &text);
         if Identity::read(dev)? != identity || !saved.starts_with(&root) {
             return None;
         }
@@ -154,20 +158,33 @@ impl Tree {
             params,
             identity,
             saved,
+            pressure,
         })
     }
 
-    pub(in crate::nss_qdisc) fn verified(&self) -> bool {
-        Identity::read(&self.dev).as_ref() == Some(&self.identity)
-            && tc_show_qdisc(&self.dev)
-                .and_then(|s| fingerprint(&s, self.params.rate_kbit))
-                .as_ref()
-                == Some(&self.saved)
-            && Identity::read(&self.dev).as_ref() == Some(&self.identity)
+    fn checked(&self) -> Option<String> {
+        if Identity::read(&self.dev).as_ref() != Some(&self.identity) {
+            return None;
+        }
+        let text = tc_show_qdisc(&self.dev)?;
+        (fingerprint(&text, self.params.rate_kbit).as_ref() == Some(&self.saved)
+            && Identity::read(&self.dev).as_ref() == Some(&self.identity))
+        .then_some(text)
+    }
+    pub(in crate::nss_qdisc) fn verified(&mut self) -> bool {
+        let Some(text) = self.checked() else {
+            return false;
+        };
+        self.pressure.update(&self.dev, self.identity.index, &text);
+        true
+    }
+    pub(in crate::nss_qdisc) fn pressure(&self) -> serde_json::Value {
+        self.pressure
+            .json(self.params.rate_kbit.saturating_mul(125))
     }
 
     pub(in crate::nss_qdisc) fn remove(&self) -> bool {
-        self.verified()
+        self.checked().is_some()
             && run_tc(&["qdisc", "del", "dev", &self.dev, "root", "handle", "1:"].map(String::from))
             && tc_show_qdisc(&self.dev).is_some_and(|s| root_available(&s))
             && Identity::read(&self.dev).as_ref() == Some(&self.identity)

@@ -30,7 +30,16 @@ const window = {
 };
 const api = new Function('rpc', 'window', '_',
     ui.split('return view.extend(')[0] +
-    'return { applyCaps, confirmUpload, canonicalHost, validateReflectors, validatePorts, validateRate, fmtRate, fmtBytes, renderOffloadStatus };')(rpc, window, s => s);
+    'return { applyCaps, confirmUpload, canonicalHost, validateReflectors, validatePorts, validateRate, fmtRate, fmtBytes, renderOffloadStatus, svgLinePts, tailLabel };')(rpc, window, s => s);
+const delay = {samples: 19, p95_ms: [0, 1], p99_ms: [70, 80]};
+assert.equal(api.tailLabel(delay), '');
+delay.samples = 20;
+assert.match(api.tailLabel(delay), /p95/);
+assert.doesNotMatch(api.tailLabel(delay), /p99/);
+delay.samples = 100;
+assert.match(api.tailLabel(delay), /p99 70–80/);
+assert.equal(api.svgLinePts([1, 2, null, 1], 2, 100, 100, 0, [0, 100, 200, 400]),
+    'M0.0,50.0 L25.0,0.0 M100.0,50.0');
 const pill = {style: {}, lastChild: {}};
 const note = {style: {}};
 const ppe = {

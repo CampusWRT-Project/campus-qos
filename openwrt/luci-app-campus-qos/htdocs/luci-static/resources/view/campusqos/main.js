@@ -187,28 +187,43 @@ function createSvg(tag, attrs) {
 	return el;
 }
 
-function svgLinePts(arr, maxV, w, h, pad) {
-	const n = arr.length;
-	if (!n) return '';
-	const uw = w - pad * 2, uh = h - pad * 2;
-	const denom = maxV > 0 ? maxV : 1;
-	const step = n > 1 ? uw / (n - 1) : 0;
-	const pts = new Array(n);
-	for (let i = 0; i < n; i++) {
-		const x = pad + i * step;
-		const y = pad + uh - (Math.min(arr[i], denom) / denom) * uh;
-		pts[i] = x.toFixed(1) + ',' + y.toFixed(1);
+function svgLinePts(arr, maxV, w, h, pad, times) {
+	const span = times[times.length - 1] - times[0];
+	const path = [];
+	let move = true;
+	for (let i = 0; i < arr.length; i++) {
+		if (!Number.isFinite(arr[i])) {
+			move = true;
+			continue;
+		}
+		const x = pad + (span > 0 ? (times[i] - times[0]) / span : 0) * (w - 2 * pad);
+		const y = h - pad - Math.min(arr[i] / Math.max(1, maxV), 1) * (h - 2 * pad);
+		path.push((move ? 'M' : 'L') + x.toFixed(1) + ',' + y.toFixed(1));
+		move = false;
 	}
-	return pts.join(' ');
+	return path.join(' ');
 }
 
-function svgAreaPts(linePts, h, pad) {
-	if (!linePts) return '';
-	const parts = linePts.split(' ');
-	const x0 = parts[0].split(',')[0];
-	const x1 = parts[parts.length - 1].split(',')[0];
-	const yBot = (h - pad).toFixed(1);
-	return x0 + ',' + yBot + ' ' + linePts + ' ' + x1 + ',' + yBot;
+function svgAreaPts(line, h, pad) {
+	return line.split('M').filter(Boolean).map(segment => {
+		const points = segment.trim().split(' L');
+		const left = points[0].split(',')[0];
+		const right = points[points.length - 1].split(',')[0];
+		return 'M' + segment.trim() + ' L' + right + ',' + (h - pad) + ' L' + left + ',' + (h - pad) + ' Z';
+	}).join(' ');
+}
+
+function tailLabel(tail) {
+	if (!tail) return '';
+	const labels = [];
+	for (const [p, threshold] of [[95, 20], [99, 100]]) {
+		const bounds = tail['p' + p + '_ms'];
+		if (tail.samples >= threshold && Array.isArray(bounds) && Number.isFinite(bounds[0])) {
+			const label = bounds[1] === null ? '>' + bounds[0] : bounds[0] + '–' + bounds[1];
+			labels.push('p' + p + ' ' + label + ' ms');
+		}
+	}
+	return labels.length ? ' · 超额 RTT ' + labels.join(' · ') + '（' + tail.samples + ' 轮）' : '';
 }
 
 /**
@@ -232,6 +247,12 @@ function renderOffloadStatus(data, pill, note) {
   }
   if (data.guard_upload_media?.coverage_state === 'unsupported') {
     details.push('当前版本不支持 Guard 上行媒体识别');
+  }
+  for (const q of nss.queue_pressure?.nodes || []) {
+    const backlog = q.backlog_bytes == null ? '未知' : q.backlog_bytes + ' B';
+    const estimate = Number.isFinite(q.serialization_ms) ? ' · 发送时间估算 ' + q.serialization_ms.toFixed(2) + ' ms' : '';
+    details.push((q.unshaped_lan ? '未整形 LAN ' : '') + q.kind + ' ' + q.handle + ' 积压 ' + backlog + estimate +
+        ' · 丢弃 ' + (q.drops ?? '未知') + ' · 超限 ' + (q.overlimits ?? '未知') + ' · 重排队 ' + (q.requeues ?? '未知'));
   }
   const active = nss.ecm_active || nss.hw_flowtable_active ||
       nss.hw_prio_active || nss.qdisc_active;
@@ -532,10 +553,10 @@ return view.extend({
 			const y = (g * 28).toFixed(1);
 			svg.appendChild(createSvg('line', { x1: '0', y1: y, x2: '400', y2: y, stroke: 'rgba(128,128,128,.16)', 'stroke-width': '1', 'stroke-dasharray': '3,3' }));
 		}
-		const a1 = createSvg('polygon', { fill: col1, 'fill-opacity': '0.15', points: '' });
-		const a2 = createSvg('polygon', { fill: col2, 'fill-opacity': '0.12', points: '' });
-		const l1 = createSvg('polyline', { fill: 'none', stroke: col1, 'stroke-width': '2', 'stroke-linejoin': 'round', points: '' });
-		const l2 = createSvg('polyline', { fill: 'none', stroke: col2, 'stroke-width': '2', 'stroke-linejoin': 'round', points: '' });
+		const a1 = createSvg('path', { fill: col1, 'fill-opacity': '0.15', d: '' });
+		const a2 = createSvg('path', { fill: col2, 'fill-opacity': '0.12', d: '' });
+		const l1 = createSvg('path', { fill: 'none', stroke: col1, 'stroke-width': '2', 'stroke-linejoin': 'round', d: '' });
+		const l2 = createSvg('path', { fill: 'none', stroke: col2, 'stroke-width': '2', 'stroke-linejoin': 'round', d: '' });
 		svg.appendChild(a1); svg.appendChild(a2); svg.appendChild(l1); svg.appendChild(l2);
 		const peakEl = E('span', { 'style': 'font-size:11.5px;opacity:.72;' }, '峰值: -');
 		return {
@@ -868,8 +889,9 @@ return view.extend({
 			kCl.s.textContent = '内网/本地管理直通绕过 ' + fmtNum(g.bypassed_local) + ' 包';
 
 			// History spans the first and last actual sample.
-			const hist = d.rates_valid === true && d.running ? (d.history || []).filter(pt => Array.isArray(pt) && pt.every(Number.isFinite)) : [];
-			const interval = d.stats_interval_ms ?? 1000;
+			const hist = d.rates_valid === true && d.running ? (d.history || []).filter(pt => Array.isArray(pt) && pt.length >= 5) : [];
+			const interval = d.collection_interval_ms ?? d.stats_interval_ms ?? 1000;
+			const times = hist.map((pt, i) => Number.isFinite(pt[5]) ? pt[5] : i * interval);
 			const span = d.history_span_ms ?? Math.max(0, hist.length - 1) * interval;
 			historyWindow.textContent = '采样间隔 ' + interval + ' ms · ' + hist.length + ' 个样本，覆盖 ' + (span / 1000).toFixed(2) + ' 秒';
 			const dlArr = [], ulArr = [], gmArr = [], drArr = [], latArr = [], thrArr = [];
@@ -877,6 +899,10 @@ return view.extend({
 			let maxBw = 1000, maxGm = 10, maxLat = Math.max(20, thrMs * 1.4);
 			for (let h = 0; h < hist.length; h++) {
 				const pt = hist[h];
+				if (!pt.slice(0, 5).every(Number.isFinite)) {
+					for (const data of [dlArr, ulArr, gmArr, drArr, latArr, thrArr]) data.push(null);
+					continue;
+				}
 				const dv = pt[0] || 0, uv = pt[1] || 0, gv = pt[2] || 0, rv = pt[3] || 0, lv = (pt[4] || 0) / 10.0;
 				dlArr.push(dv); ulArr.push(uv); gmArr.push(gv); drArr.push(rv); latArr.push(lv); thrArr.push(thrMs);
 				if (dv > maxBw) maxBw = dv;
@@ -885,22 +911,22 @@ return view.extend({
 				if (rv > maxGm) maxGm = rv;
 				if (lv > maxLat) maxLat = lv;
 			}
-			const pDl = svgLinePts(dlArr, maxBw, 400, 112, 4);
-			const pUl = svgLinePts(ulArr, maxBw, 400, 112, 4);
-			chBw.l1.setAttribute('points', pDl); chBw.a1.setAttribute('points', svgAreaPts(pDl, 112, 4));
-			chBw.l2.setAttribute('points', pUl); chBw.a2.setAttribute('points', svgAreaPts(pUl, 112, 4));
+			const pDl = svgLinePts(dlArr, maxBw, 400, 112, 4, times);
+			const pUl = svgLinePts(ulArr, maxBw, 400, 112, 4, times);
+			chBw.l1.setAttribute('d', pDl); chBw.a1.setAttribute('d', svgAreaPts(pDl, 112, 4));
+			chBw.l2.setAttribute('d', pUl); chBw.a2.setAttribute('d', svgAreaPts(pUl, 112, 4));
 			chBw.peak.textContent = hist.length ? '窗口峰值 ' + fmtKbps(Math.max(...dlArr, ...ulArr)) : '窗口暂无有效样本';
 
-			const pLat = svgLinePts(latArr, maxLat, 400, 112, 4);
-			const pThr = svgLinePts(thrArr, maxLat, 400, 112, 4);
-			chLat.l1.setAttribute('points', pLat); chLat.a1.setAttribute('points', svgAreaPts(pLat, 112, 4));
-			chLat.l2.setAttribute('points', pThr); chLat.a2.setAttribute('points', '');
-			chLat.peak.textContent = '当前 +Δ' + Number(lat.delta_ms || 0).toFixed(1) + 'ms · 阈值 ' + thrMs.toFixed(0) + 'ms';
+			const pLat = svgLinePts(latArr, maxLat, 400, 112, 4, times);
+			const pThr = svgLinePts(thrArr, maxLat, 400, 112, 4, times);
+			chLat.l1.setAttribute('d', pLat); chLat.a1.setAttribute('d', svgAreaPts(pLat, 112, 4));
+			chLat.l2.setAttribute('d', pThr); chLat.a2.setAttribute('d', '');
+			chLat.peak.textContent = '当前 +Δ' + Number(lat.delta_ms || 0).toFixed(1) + 'ms · 阈值 ' + thrMs.toFixed(0) + 'ms' + tailLabel(d.excess_rtt);
 
-			const pGm = svgLinePts(gmArr, maxGm, 400, 112, 4);
-			const pDr = svgLinePts(drArr, maxGm, 400, 112, 4);
-			chGm.l1.setAttribute('points', pGm); chGm.a1.setAttribute('points', svgAreaPts(pGm, 112, 4));
-			chGm.l2.setAttribute('points', pDr); chGm.a2.setAttribute('points', svgAreaPts(pDr, 112, 4));
+			const pGm = svgLinePts(gmArr, maxGm, 400, 112, 4, times);
+			const pDr = svgLinePts(drArr, maxGm, 400, 112, 4, times);
+			chGm.l1.setAttribute('d', pGm); chGm.a1.setAttribute('d', svgAreaPts(pGm, 112, 4));
+			chGm.l2.setAttribute('d', pDr); chGm.a2.setAttribute('d', svgAreaPts(pDr, 112, 4));
 			chGm.peak.textContent = '窗口峰值: ' + fmtNum(maxGm) + ' pps';
 
 			// Priority tier distribution bar (by packets; media_pkts is a protected subset of p1_pkts)

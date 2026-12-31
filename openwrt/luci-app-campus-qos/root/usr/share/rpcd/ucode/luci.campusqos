@@ -85,6 +85,10 @@ function fresh(data, producer, ttl) {
 	    type(data.valid_for_ms) != 'int' || data.valid_for_ms <= 0) return null;
 	const now = observed_ms([data.instance_start_ms, data.monotonic_ms, data.published_ms]);
 	if (now == null) return null;
+	if (producer == 'campus-qos' && exists(data, 'observation_id') &&
+	    (type(data.observation_id) != 'int' || data.observation_id <= 0 ||
+	     data.interval_end_ms !== data.monotonic_ms || type(data.interval_start_ms) != 'int' ||
+	     data.interval_start_ms > data.interval_end_ms || data.published_ms < data.interval_end_ms)) return null;
 	const age = now - data.monotonic_ms;
 	return { age, stale: age >= min(ttl, data.valid_for_ms) };
 }
@@ -102,6 +106,11 @@ function status_view() {
 			global: { dl_bps: null, ul_bps: null, game_pps: null }, clients: [], history: [] };
 	data.running = true;
 	data.age_ms = clock.age;
+	if (data.nss_offload?.hw_prio_active && type(data.nss_offload.lane_valid_until_ms) == 'int' &&
+	    data.monotonic_ms + clock.age >= data.nss_offload.lane_valid_until_ms) {
+		data.nss_offload.hw_prio_active = false;
+		data.nss_offload.fastlane = false;
+	}
 	for (let dir in ['up', 'down']) {
 		const d = data.directions?.[dir];
 		const key = dir == 'up' ? 'ul_bps' : 'dl_bps';
@@ -126,7 +135,7 @@ function summary() {
 	return {
 		schema_version: 2, running: data.running, age_ms: data.age_ms,
 		reason: select_code(data.reason, ['ok','stale','missing_wan','unqualified_scope','unverified_policy','unverified_actuator',
-			'stale_topology','pressure','counter_reset','baseline','missing_counters','v2_rate_floor']),
+			'mixed_revision','stale_topology','pressure','counter_reset','baseline','missing_counters','v2_rate_floor']),
 		coverage_state: select_code(data.coverage_state, ['warming','partial','complete','stale','unsupported']),
 		pressure: select_code(data.pressure, ['normal','conserve','critical','recovering']),
 		phase: current ? select_code(r.phase, ['applied','verifying','failed','rejected','repair_required']) : 'unknown',

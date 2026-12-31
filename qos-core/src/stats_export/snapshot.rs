@@ -13,6 +13,7 @@ pub struct Publication<'a> {
     pub media: (Option<u32>, &'static str),
     pub reasons: Option<[qos_common::Reasons; 2]>,
     pub revision: u64,
+    pub pending: bool,
     pub errors: u64,
     pub pressure: &'static str,
     pub ecn: Option<Ecn>,
@@ -42,29 +43,41 @@ impl Publication<'_> {
         let op = self.op;
         let s = self.sample;
         let e = self.snapshot.and_then(|x| x.epoch.as_ref());
-        let sample_valid = s.rates.is_some();
-        let applied = op.applied == Some(op.desired);
         let now = records::now_ms();
+        let lane_expired = v["nss_offload"]["hw_prio_active"] == true
+            && v["nss_offload"]["lane_valid_until_ms"]
+                .as_u64()
+                .is_none_or(|end| now >= end);
+        let current = !self.pending
+            && !lane_expired
+            && op.revisions().converged()
+            && s.revision == op.revisions().committed
+            && s.start_revision == s.revision;
+        let sample_valid = s.rates.is_some() && self.at.saturating_sub(s.end) < 5000;
+        let observation_end = if s.id == 0 { self.at } else { s.end };
+        v["rates_valid"] = json!(sample_valid);
+        let applied = !self.pending && op.applied == Some(op.desired);
         for (dir, key) in [("down", "dl"), ("up", "ul")] {
             let cap = v["config"][format!("{key}_rate_bps")].as_u64().unwrap_or(0);
             let eff = v["config"][format!("eff_{key}_bps")].as_u64().unwrap_or(0);
             let bytes = s
                 .totals
                 .map(|pair| if dir == "up" { pair.1 } else { pair.0 });
-            let rate = s
-                .rates
-                .map(|pair| if dir == "up" { pair.1 } else { pair.0 });
-            let cap_known = cap > 0 && applied;
+            let rate =
+                s.rates
+                    .filter(|_| sample_valid)
+                    .map(|pair| if dir == "up" { pair.1 } else { pair.0 });
+            let cap_known = cap > 0 && applied && (current || s.id == 0);
             let source = s.source;
-            let trusted = s.actuator;
+            let trusted = s.actuator && current && sample_valid;
             let media = if dir == "up" { self.media.1 } else { "unknown" };
             v["directions"][dir] = json!({"counter_source":source,"coverage_state":s.coverage,"valid":sample_valid,"reason":s.reason,
                 "scope":if source=="tc"{"lan_tc"}else{"wan_device"},"counter_id":if source=="none"{None}else{Some(source)},
                 "ifindex":if source=="tc"{v["ifindex"].clone()}else{Value::Null},"path_epoch":s.path_epoch,
-                "monotonic_ms":self.at,"interval_ms":s.interval,"bytes_total":bytes,"bytes_per_s":rate,
+                "monotonic_ms":observation_end,"interval_ms":s.interval,"bytes_total":bytes,"bytes_per_s":rate,
                 "counters_u64":{"bytes_total":bytes.map(|n|n.to_string())},
                 "actuator":if cap>0{"tc"}else{"monitor"},"actuator_verified":trusted,
-                "requested_Bps":cap,"applied_Bps":applied.then_some(cap),"ordinary_Bps":cap_known.then_some(eff),
+                "requested_Bps":cap,"applied_Bps":(applied&&current).then_some(cap),"ordinary_Bps":cap_known.then_some(eff),
                 "backend":"cpu","guarantee":if cap==0{"monitor"}else if trusted{"police"}else{"unknown"},
                 "low_rate_floor_active":false,"media":{"coverage_state":media},"native_ipv6_host":{"coverage_state":"unsupported"}});
             if let Some(rows) = self.reasons {
@@ -94,6 +107,12 @@ impl Publication<'_> {
         }
         let ul = v["config"]["ul_rate_bps"].as_u64().unwrap_or(0);
         if v["nss_offload"].is_object() {
+            if lane_expired {
+                v["nss_offload"]["hw_prio_active"] = false.into();
+                v["nss_offload"]["fastlane"] = false.into();
+                v["nss_offload"]["verified"] = false.into();
+                v["nss_offload"]["reason"] = "media_unknown".into();
+            }
             v["nss_offload"]["rate_supported"] = json!(ul == 0 || ul >= 125_000);
             v["nss_offload"]["requested_Bps"] = json!(ul);
             // A software readback cannot certify accelerated board traffic.
@@ -150,17 +169,29 @@ impl Publication<'_> {
                 v[parent]["counters_u64"][key] = json!(n.to_string());
             }
         }
-        let degraded = v["degraded"] == true || !sample_valid || self.pressure != "normal";
+        let degraded =
+            v["degraded"] == true || !current || !sample_valid || self.pressure != "normal";
         let reason = if !applied {
             "unverified_policy"
+        } else if !current && s.rates.is_some() {
+            "mixed_revision"
         } else if self.pressure != "normal" {
             "pressure"
         } else {
             s.reason
         };
         let ecn = self.ecn.filter(|_| applied);
+        v["observation_id"] = json!(s.id);
+        v["interval_start_ms"] = json!(s.start);
+        v["interval_end_ms"] = json!(observation_end);
+        v["start_revision"] = json!(s.start_revision);
+        v["observation_revision"] = json!(s.revision);
+        v["actuator_revisions"] = op.revisions().fields();
+        v["converged"] = json!(current && sample_valid && s.actuator);
+        v["collection_interval_ms"] = json!(1000);
+        v["observation_gap"] = json!(!sample_valid);
         let header = json!({"schema_version":2,"producer":"campus-qos","role":"main","boot_id":op.boot,"instance_id":op.instance,
-            "instance_start_ms":op.started,"seq":self.seq,"monotonic_ms":self.at,"published_ms":now,"interval_ms":v["stats_interval_ms"],
+            "instance_start_ms":op.started,"seq":self.seq,"monotonic_ms":observation_end,"published_ms":now,"interval_ms":s.interval,"export_interval_ms":v["stats_interval_ms"],
             "valid_for_ms":5000,"operation_id":applied.then_some(&op.id),"applied_generation":if applied{op.applied}else{None},
             "owner_generation":op.owner,"topology_generation":op.topology,"degraded":degraded,"reason":reason,
             "coverage_state":s.coverage,"counter_source":s.source,"validity":{"topology":self.sync=="ok"||self.sync=="standalone",
@@ -218,7 +249,34 @@ impl Publication<'_> {
         }
     }
     pub fn write(&self, path: &Path, legacy: &str) -> io::Result<()> {
-        records::write_atomic(path, &self.render(legacy)?, 65536)
+        let mut raw = self.render(legacy)?;
+        let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let shed = !records::detail_space(directory)
+            || !records::detail_space(Path::new(records::DIR))
+            || self.pressure != "normal";
+        if !shed {
+            match records::write_atomic(path, &raw, 65536) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
+                result => return result,
+            }
+        }
+        let mut v: Value = serde_json::from_str(&raw)?;
+        v["omitted"] = v["observed_clients"].clone();
+        v["returned_clients"] = json!(0);
+        v["clients"] = json!([]);
+        v["clients_valid"] = json!(false);
+        v["validity"]["clients"] = json!(false);
+        v["history"] = json!([]);
+        v["history_span_ms"] = json!(0);
+        v["detail_shed"] = json!(true);
+        if let Some(map) = v.as_object_mut() {
+            map.remove("excess_rtt");
+            if let Some(nss) = map.get_mut("nss_offload").and_then(Value::as_object_mut) {
+                nss.remove("queue_pressure");
+            }
+        }
+        raw = v.to_string();
+        records::write_atomic(path, &raw, 65536)
     }
 }
 
@@ -241,6 +299,7 @@ mod tests {
             reasons: None,
             media: (None, "unknown"),
             revision: 7,
+            pending: false,
             errors: 0,
             pressure: "normal",
             ecn: None,

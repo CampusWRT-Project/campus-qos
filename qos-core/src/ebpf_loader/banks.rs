@@ -203,6 +203,17 @@ fn publish<T>(
 }
 
 impl Banks {
+    pub fn runtime(
+        &self,
+        cfg: qos_common::GlobalConfig,
+        flow: (u64, u64),
+        mirror: &Mirror,
+    ) -> Plan {
+        let mut plan = self.active.clone();
+        plan.rates(cfg, flow);
+        plan.mirror(mirror);
+        plan
+    }
     pub fn verify(&self, bpf: &Ebpf) -> Result<(), String> {
         if selector(bpf)? != self.current
             || Plan::read(bpf, self.current.active_bank)? != self.active

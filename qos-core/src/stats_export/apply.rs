@@ -6,8 +6,35 @@ use crate::{
 use serde_json::{json, Value};
 use std::{io, net::Ipv4Addr, path::Path};
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Revisions {
+    pub desired: u64,
+    pub committed: Option<u64>,
+    pub confirmed: Option<u64>,
+    pub required: bool,
+    blocked: bool,
+}
+impl Revisions {
+    pub fn request(&mut self) {
+        self.desired = self.desired.saturating_add(1);
+        self.confirmed = None;
+    }
+    pub fn commit(&mut self) {
+        self.committed = Some(self.desired);
+    }
+    pub fn converged(self) -> bool {
+        !self.blocked
+            && self.committed == Some(self.desired)
+            && (!self.required || self.confirmed == self.committed)
+    }
+    pub fn fields(self) -> Value {
+        json!({"requested":self.desired,"map_committed":self.committed,
+            "shaper_required":self.required,"shaper_confirmed":self.confirmed})
+    }
+}
 #[derive(Clone)]
 pub struct Operation {
+    revisions: Revisions,
     pub boot: String,
     pub instance: String,
     pub started: u64,
@@ -122,9 +149,33 @@ pub fn acknowledged(policy: &LoadedPolicy, expected: &str) -> bool {
 }
 
 impl Operation {
+    pub fn revisions(&self) -> Revisions {
+        self.revisions
+    }
+    pub fn request_revision(&mut self) {
+        self.revisions.request();
+    }
+    pub fn commit_revision(&mut self) {
+        self.revisions.commit();
+    }
+    pub fn confirm(&mut self, (required, ready): (bool, bool)) -> bool {
+        self.revisions.required = required;
+        self.revisions.blocked = !ready;
+        self.revisions.confirmed = if required && ready {
+            self.revisions.committed
+        } else {
+            None
+        };
+        ready && self.revisions.converged()
+    }
+
     #[cfg(test)]
     pub fn fixture() -> Self {
         Self {
+            revisions: Revisions {
+                committed: Some(0),
+                ..Default::default()
+            },
             boot: "boot".into(),
             started: 1,
             instance: "a".repeat(32),
@@ -144,6 +195,7 @@ impl Operation {
             .filter(|r| r["boot_id"] == boot && r["owner"] == "campus-qos")
             .unwrap_or_default();
         let mut op = Self {
+            revisions: Revisions::default(),
             boot,
             instance: records::nonce()?,
             started: now_ms(),
@@ -167,6 +219,7 @@ impl Operation {
         } else {
             records::nonce()?
         };
+        self.revisions.request();
         self.base = self.applied.unwrap_or(0);
         let plan = Plan::read(&self.boot)?.filter(|p| p.request == self.request);
         if let Some(expected) = policy.and_then(|p| p.managed.as_ref()) {
@@ -237,6 +290,7 @@ impl Operation {
             }
         }
         json!({"schema_version":1,"boot_id":self.boot,"instance_id":self.instance,"operation_id":self.id,"desired_generation":self.desired,
+            "request_id":self.request,"topology_generation":self.topology,"actuator_revisions":self.revisions.fields(),
             "owner_generation":self.owner,"monotonic_ms":now,"expires_ms":now+10000,"client_sets":sets,"scopes":scopes})
     }
     pub fn receipt(
@@ -245,6 +299,9 @@ impl Operation {
         p: &LoadedPolicy,
         flow: (u64, u64),
     ) -> io::Result<()> {
+        if matches!(outcome, Outcome::Applied) && !self.revisions.converged() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let receipt = self.build(outcome, p, flow);
         records::publish("receipt.json", &receipt, 4096)?;
         if matches!(outcome, Outcome::Applied) {
@@ -280,7 +337,7 @@ impl Operation {
             "phase":phase,"accepted":code!="invalid_policy","ready":ready,"degraded":failed,
             "effective_digest":ready.then(||effective_digest(p,flow)),"monotonic_ms":now,"verified_ms":ready.then_some(now),
             "checks":{"links":checked("links"),"maps":checked("maps"),"limits":checked("limits"),"qdisc":checked("qdisc")},
-            "traffic_verified":false,"traffic_evidence_id":null,"code":code,"field":failed.then_some(code),
+            "actuator_revisions":self.revisions.fields(),"traffic_verified":false,"traffic_evidence_id":null,"code":code,"field":failed.then_some(code),
             "retryable":!ready&&code!="invalid_policy","retry_after_s":if ready{0}else{1}});
         if let Some(id) = &self.reload_id {
             receipt["reload_id"] = json!(id);

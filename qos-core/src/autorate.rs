@@ -1,4 +1,18 @@
 mod icmp;
+mod tail;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Round {
+    Reply(f64),
+    Timeout,
+    Local,
+}
+
+impl From<Option<f64>> for Round {
+    fn from(v: Option<f64>) -> Self {
+        v.map_or(Self::Timeout, Self::Reply)
+    }
+}
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -74,6 +88,8 @@ pub struct LatencySnapshot {
     pub sequence: u64,
     // Bit 0 is the newest round. Exporting never consumes control evidence.
     pub success_mask: u32,
+    pub local_mask: u32,
+    pub tail: tail::Tail,
     pub covered: usize,
     pub failures: Vec<(Ipv4Addr, u64)>,
     pub cur_ms: f64,
@@ -91,6 +107,8 @@ impl Default for LatencySnapshot {
         Self {
             sequence: 0,
             success_mask: 0,
+            local_mask: 0,
+            tail: tail::Tail::default(),
             covered: 0,
             failures: Vec::new(),
             cur_ms: 0.0,
@@ -142,7 +160,9 @@ struct ProbeState {
     failures: HashMap<Ipv4Addr, u64>,
     last_success: HashMap<Ipv4Addr, (u64, Instant)>,
     recent_rtts: VecDeque<(f64, f64, Ipv4Addr, Instant)>,
-    recent_ok: VecDeque<bool>,
+    recent_ok: VecDeque<Round>,
+    tail: tail::Histogram,
+    first_round: Option<Instant>,
     baseline_and_previous: HashMap<Ipv4Addr, (f64, f64)>,
     jitter_ms: f64,
     last_reflector: String,
@@ -151,17 +171,26 @@ struct ProbeState {
 impl ProbeState {
     fn set_load(&mut self, load: Load) {
         self.load_unknown = matches!(load, Load::Unknown);
+        if self.load_unknown {
+            self.recent_rtts.clear();
+            self.recent_ok.clear();
+        }
         if load == Load::Idle {
             self.idle_since.get_or_insert(self.sequence);
         } else {
             self.idle_since = None;
         }
     }
-    fn record_sample(&mut self, rtt_ms: Option<f64>, reflector: Ipv4Addr) {
+    fn record_sample(&mut self, rtt_ms: impl Into<Round>, reflector: Ipv4Addr) {
         self.record_at(rtt_ms, reflector, Instant::now());
     }
 
-    fn record_at(&mut self, rtt_ms: Option<f64>, reflector: Ipv4Addr, now: Instant) {
+    fn failed(&mut self, ip: Ipv4Addr) {
+        *self.failures.entry(ip).or_default() += 1;
+    }
+    fn record_at(&mut self, result: impl Into<Round>, reflector: Ipv4Addr, now: Instant) {
+        let result = result.into();
+        let age = now.duration_since(*self.first_round.get_or_insert(now));
         self.sequence = self.sequence.wrapping_add(1);
         self.recent_rtts
             .retain(|entry| now.duration_since(entry.3) <= RTT_AGE);
@@ -171,28 +200,22 @@ impl ProbeState {
                 .is_some_and(|(_, at)| now.duration_since(*at) <= BASELINE_AGE)
         });
         self.last_reflector = reflector.to_string();
-        if rtt_ms.is_some() {
-            self.last_success.insert(reflector, (self.sequence, now));
-        } else {
-            *self.failures.entry(reflector).or_default() += 1;
+        if self.load_unknown {
+            self.tail.record(age, Err(2));
+            return;
         }
         if self.recent_ok.len() >= WINDOW as usize {
             self.recent_ok.pop_front();
         }
-        if let Some(rtt) = rtt_ms {
-            self.recent_ok.push_back(true);
+        self.recent_ok.push_back(result);
+        if let Round::Reply(rtt) = result {
+            self.last_success.insert(reflector, (self.sequence, now));
             if self.recent_rtts.len() >= 5 {
                 self.recent_rtts.pop_front();
             }
 
             // Track baseline RTT per reflector so failing over to a farther reflector
             // never triggers a false bufferbloat backoff.
-            if self.load_unknown {
-                if let Some((base, _)) = self.baseline_and_previous.get(&reflector) {
-                    self.recent_rtts.push_back((rtt, *base, reflector, now));
-                }
-                return;
-            }
             let (base, prev) = self
                 .baseline_and_previous
                 .entry(reflector)
@@ -209,14 +232,20 @@ impl ProbeState {
                 0.0
             };
             *base += (rtt - *base) * weight;
+            self.tail.record(age, Ok((rtt - *base).max(0.)));
             self.recent_rtts.push_back((rtt, *base, reflector, now));
             self.jitter_ms = self.jitter_ms * 0.875 + (rtt - *prev).abs() * 0.125;
             *prev = rtt;
         } else {
-            self.recent_ok.push_back(false);
-            if !self.recent_ok.contains(&true) {
+            if result == Round::Local {
+                self.tail.record(age, Err(1));
+                return;
+            }
+            self.tail.record(age, Err(0));
+            self.failed(reflector);
+            if !self.recent_ok.iter().any(|r| matches!(r, Round::Reply(_))) {
                 self.recent_rtts.clear();
-                self.baseline_and_previous.clear();
+                // Age propagation independently of short vote and loss windows.
                 self.jitter_ms = 0.0;
             }
         }
@@ -227,8 +256,16 @@ impl ProbeState {
     }
 
     fn snapshot_at(&self, now: Instant) -> LatencySnapshot {
-        let total_ok = self.recent_ok.len();
-        let failed = self.recent_ok.iter().filter(|&&ok| !ok).count();
+        let total_ok = self
+            .recent_ok
+            .iter()
+            .filter(|&&r| r != Round::Local)
+            .count();
+        let failed = self
+            .recent_ok
+            .iter()
+            .filter(|&&r| r == Round::Timeout)
+            .count();
         let loss_pct = if total_ok > 0 {
             (failed as f64 * 100.0) / total_ok as f64
         } else {
@@ -256,10 +293,16 @@ impl ProbeState {
         failures.sort_unstable();
         LatencySnapshot {
             sequence: self.sequence,
-            success_mask: self
+            success_mask: self.recent_ok.iter().fold(0, |bits, &ok| {
+                (bits << 1) | u32::from(matches!(ok, Round::Reply(_)))
+            }),
+            local_mask: self
                 .recent_ok
                 .iter()
-                .fold(0, |bits, &ok| (bits << 1) | u32::from(ok)),
+                .fold(0, |bits, &r| (bits << 1) | u32::from(r == Round::Local)),
+            tail: self
+                .tail
+                .read(now.duration_since(self.first_round.unwrap_or(now))),
             covered: self
                 .last_success
                 .values()
@@ -287,21 +330,27 @@ const ROUND_BUDGET: Duration = Duration::from_millis(400);
 fn probe_round(
     list: &[Ipv4Addr],
     start: usize,
-    mut probe: impl FnMut(Ipv4Addr) -> Option<f64>,
-) -> (Ipv4Addr, Option<f64>, Option<Ipv4Addr>) {
+    mut probe: impl FnMut(Ipv4Addr) -> Round,
+) -> (Ipv4Addr, Round, Option<Ipv4Addr>) {
     let first = list[start % list.len()];
     let sample = probe(first);
-    if sample.is_some() || list.len() == 1 {
+    if matches!(sample, Round::Reply(_)) || list.len() == 1 {
         return (first, sample, None);
     }
     let second = list[(start + 1) % list.len()];
-    (second, probe(second), Some(first))
+    let result = match (sample, probe(second)) {
+        (Round::Local, Round::Timeout) => Round::Local,
+        (_, other) => other,
+    };
+    (second, result, (sample == Round::Timeout).then_some(first))
 }
 
 struct ProbeSession {
     reflectors: Arc<[Ipv4Addr]>,
     interval: Duration,
     state: ProbeState,
+    path: Option<String>,
+    fence: u64,
     stopping: bool,
 }
 
@@ -311,12 +360,48 @@ impl ProbeSession {
             reflectors: Arc::from(cfg.reflectors.as_slice()),
             interval: Self::interval(cfg),
             state: ProbeState::default(),
+            path: None,
+            fence: 0,
             stopping: false,
         }
     }
 
     fn interval(cfg: &AutoRateConfig) -> Duration {
         Duration::from_millis(if cfg.enabled { 500 } else { 3000 })
+    }
+
+    fn bind(&mut self, path: String) -> bool {
+        if self.path.as_ref() == Some(&path) {
+            return false;
+        }
+        self.path = Some(path);
+        self.fence = self.fence.wrapping_add(1);
+        self.state = ProbeState::default();
+        self.state.set_load(Load::Unknown);
+        true
+    }
+
+    fn stop(&mut self) {
+        self.stopping = true;
+        self.fence = self.fence.wrapping_add(1);
+    }
+    fn snapshot(&self) -> LatencySnapshot {
+        self.state.snapshot()
+    }
+    fn set_load(&mut self, load: Load) {
+        if self.state.load_unknown != (load == Load::Unknown) {
+            self.fence = self.fence.wrapping_add(1);
+        }
+        self.state.set_load(load);
+    }
+    fn finish(&mut self, fence: u64, ip: Ipv4Addr, hit: Round, miss: Option<Ipv4Addr>) {
+        if self.fence != fence {
+            return;
+        }
+        if let Some(failed) = miss {
+            self.state.failed(failed);
+        }
+        self.state.record_sample(hit, ip);
     }
 
     fn reconfigure(&mut self, cfg: &AutoRateConfig) {
@@ -388,12 +473,12 @@ impl LatencyProber {
 
                 loop {
                     let started = Instant::now();
-                    let list = {
+                    let (list, fence) = {
                         let session = worker.lock().unwrap_or_else(|p| p.into_inner());
                         if session.stopping {
                             break;
                         }
-                        Arc::clone(&session.reflectors)
+                        (Arc::clone(&session.reflectors), session.fence)
                     };
                     if !list.is_empty() {
                         let start = idx % list.len();
@@ -401,7 +486,7 @@ impl LatencyProber {
                         let end = started + ROUND_BUDGET;
                         let (ip, hit, miss) = probe_round(&list, start, |ip| {
                             if Instant::now() >= end {
-                                return None;
+                                return Round::Local;
                             }
                             let rtt = icmp::probe_icmp_once(fd, ip, ident, seq, end);
                             seq = seq.wrapping_add(1);
@@ -409,10 +494,7 @@ impl LatencyProber {
                         });
                         let mut session = worker.lock().unwrap_or_else(|p| p.into_inner());
                         if Arc::ptr_eq(&list, &session.reflectors) {
-                            if let Some(failed) = miss {
-                                *session.state.failures.entry(failed).or_default() += 1;
-                            }
-                            session.state.record_sample(hit, ip);
+                            session.finish(fence, ip, hit, miss);
                         }
                     }
                     let delay = worker.lock().unwrap_or_else(|p| p.into_inner()).interval;
@@ -434,19 +516,22 @@ impl LatencyProber {
         }
     }
 
+    pub fn bind(&self, path: String) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bind(path)
+    }
     pub fn set_load(&self, load: Load) {
         self.session
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .state
             .set_load(load);
     }
-
     pub fn snapshot(&self) -> LatencySnapshot {
         self.session
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .state
             .snapshot()
     }
 }
@@ -457,7 +542,7 @@ impl Drop for LatencyProber {
             self.session
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .stopping = true;
+                .stop();
             handle.thread().unpark();
             if handle.join().is_err() {
                 eprintln!("[qos-core] latency probe thread panicked");
@@ -487,6 +572,8 @@ pub struct AutoRateController {
     cur_ul_bps: u64,
     congest_streak: [u8; 2],
     last_sequence: Option<u64>,
+    clean_after_loss: u64,
+    loss_block: [Option<(u32, u32)>; 2],
     state: &'static str,
     adjustments: u64,
 }
@@ -500,6 +587,8 @@ impl AutoRateController {
             cur_ul_bps: cur_ul,
             congest_streak: [0; 2],
             last_sequence: None,
+            clean_after_loss: 4,
+            loss_block: [None; 2],
             state: if cfg.enabled { "steady" } else { "monitor" },
             adjustments: 0,
             cfg,
@@ -511,6 +600,7 @@ impl AutoRateController {
             return;
         }
         self.congest_streak = [0; 2];
+        self.loss_block = [None; 2];
         if cfg.enabled != self.cfg.enabled || cfg.reflectors != self.cfg.reflectors {
             self.last_sequence = None;
         }
@@ -533,7 +623,9 @@ impl AutoRateController {
     pub fn load(&self, dl: u64, ul: u64) -> Load {
         // A collapsed path can be saturated far below the configured ceiling.
         // Learn a higher idle baseline only below 1 Mbps in both directions.
-        if dl >= (self.cur_dl_bps / 4).min(125_000) || ul >= (self.cur_ul_bps / 4).min(125_000) {
+        if dl >= (self.cur_dl_bps / 4).clamp(1, 125_000)
+            || ul >= (self.cur_ul_bps / 4).clamp(1, 125_000)
+        {
             Load::Busy
         } else {
             Load::Idle
@@ -551,6 +643,7 @@ impl AutoRateController {
         // A missing traffic interval cannot donate its replies to a later vote.
         self.last_sequence = Some(sequence);
         self.congest_streak = [0; 2];
+        self.loss_block = [None; 2];
         if self.cfg.enabled {
             self.state = "warming_up";
         }
@@ -566,17 +659,30 @@ impl AutoRateController {
             .saturating_sub(self.last_sequence.unwrap_or(0))
             .min(WINDOW);
         self.last_sequence = Some(lat.sequence);
-        let successes = (lat.success_mask & ((1 << rounds) - 1)).count_ones();
+        let mask = (1 << rounds) - 1;
+        if lat.local_mask & mask != 0 {
+            self.missing_load(lat.sequence);
+            self.state = "probe_unknown";
+            return None;
+        }
+        let successes = (lat.success_mask & mask).count_ones();
         let failures = rounds - u64::from(successes);
+        self.clean_after_loss = if failures > 0 {
+            0
+        } else {
+            self.clean_after_loss.saturating_add(rounds)
+        };
         // A whole interval without a reply cannot distinguish a dead reflector
         // from congestion. Hold the cap even when the rolling loss is high.
         if self.cfg.enabled && failures == rounds {
             self.congest_streak = [0; 2];
+            self.loss_block = [None; 2];
             self.state = "blackout";
             return None;
         }
         if !self.cfg.enabled || lat.samples < 3 {
             self.congest_streak = [0; 2];
+            self.loss_block = [None; 2];
             self.state = if self.cfg.enabled {
                 "warming_up"
             } else {
@@ -594,33 +700,51 @@ impl AutoRateController {
         // With sustained RTT inflation, 10 Mbps of real demand is evidence
         // even when an abrupt bottleneck change defeats the relative gate.
         let loaded = |traffic: u64, cap: u64| {
-            traffic >= cap / 4 || (lat.delta_ms > self.cfg.rtt_thresh_ms && traffic >= 1_250_000)
+            traffic >= (cap / 4).max(1)
+                || (lat.delta_ms > self.cfg.rtt_thresh_ms && traffic >= 1_250_000)
         };
         let dl_loaded = loaded(dl_bps, self.cur_dl_bps);
         let ul_loaded = loaded(ul_bps, self.cur_ul_bps);
 
-        if lat.delta_ms > self.cfg.rtt_thresh_ms || lat.loss_pct >= 15.0 {
-            // A latency spike is not proof of demand. Require two loaded
-            // observations per direction and bound each decrease to 15%.
-            let [down, up] = &mut self.congest_streak;
-            for (streak, loaded, rate, min) in [
-                (down, dl_loaded, &mut self.cur_dl_bps, self.cfg.dl_min_bps),
-                (up, ul_loaded, &mut self.cur_ul_bps, self.cfg.ul_min_bps),
-            ] {
-                *streak = if loaded { streak.saturating_add(1) } else { 0 };
-                if *streak >= 2 {
-                    *rate = ((u128::from(*rate) * 85 / 100) as u64).max(min);
-                    *streak = 0;
-                }
+        let inflated = lat.delta_ms > self.cfg.rtt_thresh_ms;
+        for (i, (loaded, rate, min)) in [
+            (dl_loaded, &mut self.cur_dl_bps, self.cfg.dl_min_bps),
+            (ul_loaded, &mut self.cur_ul_bps, self.cfg.ul_min_bps),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let previous = self.loss_block[i].take();
+            if !loaded {
+                self.congest_streak[i] = 0;
+                continue;
             }
-            self.state = if prev_dl != self.cur_dl_bps || prev_ul != self.cur_ul_bps {
-                "backing_off"
+            self.congest_streak[i] = if inflated {
+                self.congest_streak[i].saturating_add(1)
             } else {
-                "steady"
+                0
             };
+            // Never spend one missed round twice. A blackout or missing
+            // interval has already retired both halves of any open block.
+            let loss = if let Some((n, miss)) = previous {
+                (miss + failures as u32) * 100 >= (n + rounds as u32) * 15
+            } else {
+                self.loss_block[i] = Some((rounds as u32, failures as u32));
+                false
+            };
+            if self.congest_streak[i] >= 2 || loss {
+                *rate = ((u128::from(*rate) * 85 / 100) as u64).max(min);
+                self.congest_streak[i] = 0;
+                self.loss_block[i] = None;
+            }
+        }
+        if prev_dl != self.cur_dl_bps || prev_ul != self.cur_ul_bps {
+            self.state = "backing_off";
         } else {
-            self.congest_streak = [0; 2];
-            if lat.delta_ms < self.cfg.rtt_thresh_ms * 0.5 && (dl_high || ul_high) {
+            if self.clean_after_loss >= 4
+                && lat.delta_ms < self.cfg.rtt_thresh_ms * 0.5
+                && (dl_high || ul_high)
+            {
                 // Additive Increase when latency is clean under load
                 if dl_high && self.cur_dl_bps < self.cfg.dl_max_bps {
                     let inc = (self.cur_dl_bps / 20).max(250_000); // +5% or +2 Mbps

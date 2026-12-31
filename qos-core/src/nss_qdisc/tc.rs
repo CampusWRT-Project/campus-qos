@@ -131,7 +131,9 @@ pub(super) fn build_tc_plan(tree: &AppliedTree, p: &NssTreeParams) -> Vec<Vec<St
     cmds
 }
 
+mod pressure;
 mod readback;
+pub(super) use pressure::Pressure;
 pub(super) use readback::Identity;
 use readback::{Node, Observed};
 use std::io::Read;
@@ -191,6 +193,26 @@ fn plan(tree: &AppliedTree) -> Vec<Vec<String>> {
         tree,
         &calc_nss_params(tree.ul_kbit, tree.base_mtu, tree.burst_ms),
     )
+}
+
+pub(super) fn verify_pressure(tree: &AppliedTree, pressure: &mut Pressure) -> bool {
+    let Some(expected) = Observed::from_plan(&tree.identity, &plan(tree)) else {
+        return false;
+    };
+    let dev = &tree.phys_dev;
+    if Identity::read(dev).as_ref() != Some(&tree.identity) {
+        return false;
+    }
+    let Some(text) = tc_show_qdisc(dev) else {
+        return false;
+    };
+    if Identity::read(dev).as_ref() != Some(&tree.identity)
+        || Observed::parse(tree.identity.clone(), &text).as_ref() != Some(&expected)
+    {
+        return false;
+    }
+    pressure.update(dev, tree.identity.index, &text);
+    true
 }
 
 pub(super) fn verify_tree(tree: &AppliedTree) -> bool {

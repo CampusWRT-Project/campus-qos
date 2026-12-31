@@ -278,3 +278,37 @@ fn builds_dsa_lanes_plan_with_default_leaf_before_shaper() {
     assert!(direct[0].contains(&"nsstbl".to_string()));
     assert!(direct[1].contains(&"set_default".to_string()));
 }
+
+#[test]
+fn queue_sizes_are_not_ownership_or_sojourn() {
+    let mut p = Pressure::default();
+    p.update("wan", 7, DIRECT);
+    let q = p.json(2_500_000);
+    let root = &q["nodes"][0];
+    assert_eq!(root["sent_bytes"], 33000);
+    assert_eq!(root["sent_packets"], 23);
+    assert_eq!(root["drops"], 1);
+    assert!(root["backlog_bytes"].is_null() && root["serialization_ms"].is_null());
+    assert_eq!(q["nodes"][1]["backlog_bytes"], 0);
+    p.update("wan", 7, &DIRECT.replace("33000", "42"));
+    assert_eq!(p.json(2_500_000)["nodes"][0]["reset"], true);
+    p.update(
+        "wan",
+        7,
+        &DSA.replace(
+            "qdisc nsstbl",
+            " backlog 12500b 3p requeues 5\nqdisc nsstbl",
+        )
+        .replace(
+            "qdisc nssprio 2:",
+            " backlog 12500b 3p requeues 5\nqdisc nssprio 2:",
+        ),
+    );
+    let d = p.json(2_500_000);
+    assert!(d["nodes"][1]["serialization_ms"].is_null());
+    assert_eq!(d["nodes"][1]["unshaped_lan"], true);
+    assert_eq!(d["nodes"][2]["serialization_ms"], 5.);
+    assert_eq!(d["nodes"][2]["requeues"], 5);
+    p.update("wan", 7, &DIRECT.replace("0b", "bad"));
+    assert!(p.json(0)["nodes"][1]["backlog_bytes"].is_null());
+}

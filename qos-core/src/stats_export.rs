@@ -19,7 +19,8 @@ const HISTORY_CAP: usize = 60;
 
 #[derive(Clone, Copy)]
 struct HistPoint {
-    time_s: f64,
+    end: u64,
+    valid: bool,
     dl_kbps: u64,
     ul_kbps: u64,
     game_pps: u64,
@@ -81,6 +82,7 @@ struct Row {
     ago_s: u64,
 }
 
+#[derive(Clone, Copy)]
 pub struct Rates {
     pub dl_bps: u64,
     pub ul_bps: u64,
@@ -93,14 +95,9 @@ pub struct Rates {
     wan_valid: bool,
 }
 
-impl Rates {
-    pub fn pps(&self) -> u64 {
-        self.rx_pps.saturating_add(self.tx_pps)
-    }
-}
-
 #[derive(Default)]
 pub struct RateTracker {
+    cached: Option<(u64, Rates)>,
     last_game: Option<(u64, f64)>,
     prev_global: Option<(GlobalState, f64)>,
     prev_clients: HashMap<u32, (ClientState, f64)>,
@@ -114,6 +111,38 @@ pub struct RateTracker {
 }
 
 impl RateTracker {
+    pub fn rendered(&self) -> &str {
+        &self.output
+    }
+    pub fn collect(
+        &mut self,
+        cfg: &GlobalConfig,
+        gs: &GlobalState,
+        sample: Sample,
+        lat: &LatencySnapshot,
+    ) -> Rates {
+        if let Some((id, rates)) = self.cached {
+            if sample.id <= id {
+                return rates;
+            }
+        }
+        let rates = self.sample(cfg, gs, sample.end as f64 / 1000., sample);
+        self.cached = Some((sample.id, rates));
+        if self.history.len() >= HISTORY_CAP {
+            self.history.pop_front();
+        }
+        self.history.push_back(HistPoint {
+            end: sample.end,
+            valid: rates.valid,
+            dl_kbps: rates.dl_bps.saturating_mul(8) / 1000,
+            ul_kbps: rates.ul_bps.saturating_mul(8) / 1000,
+            game_pps: rates.game_pps,
+            drop_pps: rates.drop_pps,
+            delta_rtt_x10: (lat.delta_ms.max(0.) * 10.).round() as u64,
+        });
+        rates
+    }
+
     pub fn sample(
         &mut self,
         cfg: &GlobalConfig,
@@ -125,7 +154,11 @@ impl RateTracker {
         let wan_valid = valid && sample.source == "wan_leaf";
         let (dl_bps, ul_bps) = sample.rates.unwrap_or_default();
         let (rx_pps, tx_pps, game_pps, drop_pps) = if let Some((pg, pt)) = self.prev_global {
-            let dt = (now_mono_s - pt).max(0.1);
+            let dt = if sample.interval > 0 {
+                sample.interval as f64 / 1000.
+            } else {
+                (now_mono_s - pt).max(0.1)
+            };
             let drx_p = gs.total_rx_pkts.saturating_sub(pg.total_rx_pkts) as f64;
             let dtx_p = gs.total_tx_pkts.saturating_sub(pg.total_tx_pkts) as f64;
             let dgm = gs.total_game_pkts.saturating_sub(pg.total_game_pkts) as f64;
@@ -220,23 +253,12 @@ impl RateTracker {
             activity,
             valid,
             wan_valid,
-        } = self.sample(cfg, gs, now_mono_s, sample);
-        let game_active = activity == GameActivity::Active;
-        if self.history.len() >= HISTORY_CAP {
-            self.history.pop_front();
-        }
-        if !valid {
-            self.history.clear();
+        } = if let Some((_, rates)) = self.cached {
+            rates
         } else {
-            self.history.push_back(HistPoint {
-                time_s: now_mono_s,
-                dl_kbps: (dl_bps.saturating_mul(8)) / 1000,
-                ul_kbps: (ul_bps.saturating_mul(8)) / 1000,
-                game_pps,
-                drop_pps,
-                delta_rtt_x10: (lat.delta_ms.max(0.0) * 10.0).round() as u64,
-            });
-        }
+            self.sample(cfg, gs, now_mono_s, sample)
+        };
+        let game_active = activity == GameActivity::Active;
         let eff_dl_cap = if cfg.dl_rate_bps > 0 && game_active {
             let keep = 100u64.saturating_sub(cfg.game_reserve_pct.min(50) as u64);
             qos_common::scaled_limit(cfg.dl_rate_bps, keep)
@@ -310,9 +332,10 @@ impl RateTracker {
         }
         rows.sort_unstable_by_key(rank);
         let returned_clients = rows.len();
-        let history_span_ms = self.history.front().map_or(0, |first| {
-            ((now_mono_s - first.time_s) * 1000.0).round() as u64
-        });
+        let history_span_ms = self
+            .history
+            .front()
+            .map_or(0, |first| sample.end.saturating_sub(first.end));
         let out = &mut self.output;
         out.clear();
         out.reserve(4096 + HISTORY_CAP * 48 + returned_clients * 384);
@@ -372,11 +395,15 @@ impl RateTracker {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "[{},{},{},{},{}]",
-                pt.dl_kbps, pt.ul_kbps, pt.game_pps, pt.drop_pps, pt.delta_rtt_x10
-            );
+            if pt.valid {
+                let _ = write!(
+                    out,
+                    "[{},{},{},{},{},{}]",
+                    pt.dl_kbps, pt.ul_kbps, pt.game_pps, pt.drop_pps, pt.delta_rtt_x10, pt.end
+                );
+            } else {
+                let _ = write!(out, "[null,null,null,null,null,{}]", pt.end);
+            }
         }
         let _ = write!(
             out,
@@ -428,34 +455,29 @@ impl RateTracker {
             let _ = write!(out, "\"{ip}\":{n}");
         }
         out.push_str("},");
+        let tail = &lat.tail;
+        let bounds = serde_json::json!({"samples":tail.count,"window_s":tail.window_s,"p95_ms":tail.p95,"p99_ms":tail.p99,
+            "timeout":tail.excluded[0],"local":tail.excluded[1],"unknown_load":tail.excluded[2]});
+        let _ = write!(out, "\"excess_rtt\":{bounds},");
         if let Some(tsnap) = tuner {
-            let _ = write!(
-                out,
-                "\"tuner\":{{\"cpus\":{},\"ram_mb\":{},\"nss\":{},\"eth_nics\":{},\"wifi_nics\":{},\"profile\":\"{}\",\"netdev_budget\":{},\"netdev_budget_usecs\":{},\"rps_active\":{},\"max_cpu_pct\":{:.1},\"max_softirq_pct\":{:.1},\"irq_migrations\":{}}},",
-                tsnap.cpus,
-                tsnap.ram_mb,
-                if tsnap.nss_active { "true" } else { "false" },
-                tsnap.eth_nics,
-                tsnap.wifi_nics,
-                tsnap.profile,
-                tsnap.netdev_budget,
-                tsnap.netdev_budget_usecs,
-                if tsnap.rps_active { "true" } else { "false" },
-                tsnap.max_cpu_pct,
-                tsnap.max_softirq_pct,
-                tsnap.irq_migrations,
-            );
+            let value = serde_json::json!({"cpus":tsnap.cpus,"ram_mb":tsnap.ram_mb,"nss":tsnap.nss_active,"eth_nics":tsnap.eth_nics,
+                "wifi_nics":tsnap.wifi_nics,"profile":tsnap.profile,"netdev_budget":tsnap.netdev_budget,"netdev_budget_usecs":tsnap.netdev_budget_usecs,
+                "rps_active":tsnap.rps_active,"max_cpu_pct":tsnap.cpu_valid.then_some(tsnap.max_cpu_pct),
+                "max_softirq_pct":tsnap.cpu_valid.then_some(tsnap.max_softirq_pct),"irq_migrations":tsnap.irq_migrations,
+                "admitted_pps":tsnap.packets.map(|v|v[0]),"rejected_pps":tsnap.packets.map(|v|v[1]),"bypassed_pps":tsnap.packets.map(|v|v[2])});
+            let _ = write!(out, "\"tuner\":{value},");
         }
         if let Some(nsnap) = nss_qdisc {
             let offload = serde_json::json!({
                 "backend": nsnap.backend.as_str(),
+                "queue_pressure":nsnap.queue_pressure,
                 "reason": nsnap.reason,
                 "verified": nsnap.verified,
                 "hw_flowtable_active": nsnap.hw_flowtable_active,
                 "ecm_active": nsnap.ecm_active,
                 "qdisc_capable": nsnap.qdisc_capable,
                 "qdisc_active": nsnap.qdisc_active,
-                "hw_prio_active": nsnap.hw_prio_active,
+                "hw_prio_active": nsnap.hw_prio_active,"lane_epoch":nsnap.lane_epoch,"lane_valid_until_ms":nsnap.lane_until,
                 "shaper_dev": nsnap.shaper_dev,
                 "lanes": nsnap.lanes,
                 "ul_kbit": nsnap.ul_kbit,
@@ -665,3 +687,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod clock_tests;

@@ -95,19 +95,25 @@ impl QosEbpfEngine {
         Ok(())
     }
 
+    pub fn verify_revision(&mut self, committed: Option<u64>, desired: u64) -> bool {
+        self.needs_full_resync =
+            self.needs_full_resync || committed != Some(desired) || self.verify_policy().is_err();
+        !self.needs_full_resync
+    }
+
     pub fn verify_policy(&self) -> Result<(), String> {
         self.banks.verify(&self.bpf)
     }
 
-    pub fn update_rates(&mut self, cfg: GlobalConfig, flow: (u64, u64)) -> Result<(), String> {
-        let mut plan = self.banks.active.clone();
-        plan.rates(cfg, flow);
-        self.commit(plan)
-    }
-
-    pub fn update_media(&mut self, m: &Mirror) -> Result<(), String> {
-        let mut plan = self.banks.active.clone();
-        plan.mirror(m);
+    // Stage both parts against one selector. If a rate write fails the
+    // resync path withdraws media rather than extending any prior TTL.
+    pub fn update_runtime(
+        &mut self,
+        cfg: GlobalConfig,
+        flow: (u64, u64),
+        mirror: &Mirror,
+    ) -> Result<(), String> {
+        let plan = self.banks.runtime(cfg, flow, mirror);
         if plan == self.banks.active {
             return Ok(());
         }

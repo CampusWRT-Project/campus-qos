@@ -11,6 +11,13 @@
 
 mod system;
 mod topology;
+mod window;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    Complete,
+    Partial,
+}
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -79,6 +86,8 @@ pub struct TunerSnapshot {
     pub netdev_budget: u32,
     pub netdev_budget_usecs: u32,
     pub rps_active: bool,
+    pub cpu_valid: bool,
+    pub packets: Option<[u64; 3]>,
     pub max_cpu_pct: f64,
     pub max_softirq_pct: f64,
     pub irq_migrations: u64,
@@ -97,6 +106,9 @@ pub struct AdaptiveTuner {
     prev_cpu_times: HashMap<usize, CpuTimes>,
     prev_irq_counts: HashMap<u32, Vec<u64>>,
     prev_poll_at: Option<Instant>,
+    window: window::Window,
+    cpu_valid: bool,
+    packets: Option<[u64; 3]>,
     last_topo_scan: Instant,
     last_irq_migrate: Option<Instant>,
     budget_profile: BudgetProfile,
@@ -191,6 +203,9 @@ impl AdaptiveTuner {
             prev_cpu_times: HashMap::new(),
             prev_irq_counts: HashMap::new(),
             prev_poll_at: None,
+            window: window::Window::default(),
+            cpu_valid: false,
+            packets: None,
             last_topo_scan: now,
             last_irq_migrate: None,
             budget_profile: BudgetProfile::LowLatency,
@@ -459,8 +474,30 @@ impl AdaptiveTuner {
         self.prev_poll_at = Some(Instant::now());
     }
 
+    pub fn pause(&mut self) {
+        self.budget_low_since = None;
+        self.rps_idle_since = None;
+        self.window = window::Window::default();
+        self.prev_cpu_times.clear();
+        self.prev_irq_counts.clear();
+        self.prev_poll_at = None;
+        self.cpu_valid = false;
+        self.packets = None;
+    }
+
     /// Periodic closed-loop step called from the qos-core main loop (self-throttled to 5s).
-    pub fn tick(&mut self, total_pps: u64, activity: GameActivity) {
+    pub fn tick(
+        &mut self,
+        at: u64,
+        gs: &qos_common::GlobalState,
+        coverage: Coverage,
+        activity: GameActivity,
+    ) {
+        self.window.push(at, gs, coverage);
+        if coverage == Coverage::Partial {
+            self.budget_low_since = None;
+            self.rps_idle_since = None;
+        }
         let game_active = activity == GameActivity::Active;
         let now = Instant::now();
         if let Some(prev) = self.prev_poll_at {
@@ -473,6 +510,9 @@ impl AdaptiveTuner {
             .map(|p| now.duration_since(p).as_secs_f64().max(1.0))
             .unwrap_or(5.0);
         self.prev_poll_at = Some(now);
+        let (packets, complete) = self.window.close(dt_secs);
+        self.packets = packets;
+        let total_pps = packets.map_or(0, |[a, r, _]| a.saturating_add(r));
 
         let interrupts = read_to_string_opt("/proc/interrupts");
         let online = interrupts
@@ -537,17 +577,26 @@ impl AdaptiveTuner {
             }
             loads
         } else {
+            self.prev_cpu_times.clear();
             Vec::new()
         };
-
-        self.max_cpu_pct = loads.iter().map(|l| l.busy_pct).fold(0.0f64, f64::max);
-        self.max_softirq_pct = loads.iter().map(|l| l.softirq_pct).fold(0.0f64, f64::max);
-
+        let peaks = window::peaks(&self.cpus, &loads);
+        self.cpu_valid = peaks.is_some();
+        let can_relax = complete && self.cpu_valid && !topology_changed;
+        if !can_relax {
+            self.budget_low_since = None;
+            self.rps_idle_since = None;
+            self.prev_irq_counts.clear();
+        }
+        if let Some((busy, si)) = peaks {
+            self.max_cpu_pct = busy;
+            self.max_softirq_pct = si;
+        }
+        let high_si = loads.iter().any(|l| l.softirq_pct >= HIGH_TP_ENTER_SI_PCT);
         // 3. Adaptive NAPI budget (LowLatency <-> HighThroughput with hysteresis)
-        let want_high_tp = (total_pps >= HIGH_TP_ENTER_PPS
-            || self.max_softirq_pct >= HIGH_TP_ENTER_SI_PCT)
-            && !(game_active && self.max_softirq_pct < HIGH_TP_ENTER_SI_PCT);
-        let below_exit = total_pps < HIGH_TP_EXIT_PPS && self.max_softirq_pct < HIGH_TP_EXIT_SI_PCT;
+        let want_high_tp = high_si || (!game_active && total_pps >= HIGH_TP_ENTER_PPS);
+        let below_exit =
+            can_relax && total_pps < HIGH_TP_EXIT_PPS && self.max_softirq_pct < HIGH_TP_EXIT_SI_PCT;
 
         match self.budget_profile {
             BudgetProfile::LowLatency => {
@@ -561,7 +610,9 @@ impl AdaptiveTuner {
                 }
             }
             BudgetProfile::HighThroughput => {
-                if below_exit || (game_active && self.max_softirq_pct < HIGH_TP_ENTER_SI_PCT) {
+                if below_exit
+                    || (can_relax && game_active && self.max_softirq_pct < HIGH_TP_ENTER_SI_PCT)
+                {
                     let since = *self.budget_low_since.get_or_insert(now);
                     if now.duration_since(since) >= BUDGET_DOWNGRADE_DWELL {
                         self.budget_low_since = None;
@@ -581,13 +632,18 @@ impl AdaptiveTuner {
         //    queues already spread traffic across CPUs; on non-NSS, relax to 0 after 30s idle)
         if self.cpus.len() >= 2 && !self.nss_active {
             if !self.rps_active {
-                if total_pps >= RPS_ENTER_PPS || self.max_softirq_pct >= RPS_ENTER_SI_PCT {
+                if total_pps >= RPS_ENTER_PPS
+                    || loads.iter().any(|l| l.softirq_pct >= RPS_ENTER_SI_PCT)
+                {
                     self.rps_idle_since = None;
                     self.rps_active = true;
                     clear_virtual_iface_rps();
                     self.apply_rps_rfs();
                 }
-            } else if total_pps < RPS_EXIT_PPS && self.max_softirq_pct < RPS_EXIT_SI_PCT {
+            } else if can_relax
+                && total_pps < RPS_EXIT_PPS
+                && self.max_softirq_pct < RPS_EXIT_SI_PCT
+            {
                 let since = *self.rps_idle_since.get_or_insert(now);
                 if now.duration_since(since) >= RPS_IDLE_DWELL {
                     self.rps_idle_since = None;
@@ -601,7 +657,7 @@ impl AdaptiveTuner {
         }
 
         // 5. Load-driven live IRQ rebalancing across CPUs (with cooldown)
-        if self.cpus.len() >= 2 {
+        if self.cpu_valid && self.cpus.len() >= 2 {
             if let Some(intr) = interrupts {
                 let samples = {
                     let pairs = self.nic_name_pairs();
@@ -676,6 +732,8 @@ impl AdaptiveTuner {
             netdev_budget: self.applied_budget,
             netdev_budget_usecs: self.applied_budget_usecs,
             rps_active: self.rps_active,
+            cpu_valid: self.cpu_valid,
+            packets: self.packets,
             max_cpu_pct: self.max_cpu_pct,
             max_softirq_pct: self.max_softirq_pct,
             irq_migrations: self.irq_migrations,

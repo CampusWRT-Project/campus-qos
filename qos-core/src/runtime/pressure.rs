@@ -28,6 +28,14 @@ impl Pressure {
     pub fn optional(&self) -> bool {
         self.level == Level::Normal && !self.missing
     }
+    pub fn detail(&self, path: &std::path::Path) -> bool {
+        let dir = std::path::Path::new(records::DIR);
+        self.optional()
+            && records::detail_space(dir)
+            && path
+                .parent()
+                .is_some_and(|p| p == dir || records::detail_space(p))
+    }
     pub fn sample(&mut self, boot: &str) {
         self.tick(memory(boot))
     }

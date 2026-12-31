@@ -221,19 +221,19 @@ fn bounded_round_reports_individual_failures_even_with_failover() {
     let mut attempts = 0;
     let (ip, rtt, miss) = probe_round(&ips, 0, |_| {
         attempts += 1;
-        None
+        Round::Timeout
     });
-    assert_eq!((ip, rtt, miss), (ips[1], None, Some(ips[0])));
+    assert_eq!((ip, rtt, miss), (ips[1], Round::Timeout, Some(ips[0])));
     assert_eq!(attempts, 2);
     assert_eq!(ATTEMPT_TIMEOUT * attempts, ROUND_BUDGET);
     let mut ok = 0;
     probe_round(&ips, 0, |_| {
         ok += 1;
-        Some(12.0)
+        Round::Reply(12.0)
     });
     assert_eq!(ok, 1);
-    let (_, reply, failed) = probe_round(&ips, 0, |ip| (ip == ips[1]).then_some(12.0));
-    assert_eq!((reply, failed), (Some(12.0), Some(ips[0])));
+    let (_, reply, failed) = probe_round(&ips, 0, |ip| (ip == ips[1]).then_some(12.0).into());
+    assert_eq!((reply, failed), (Round::Reply(12.0), Some(ips[0])));
     println!(
         "B12 silent round attempts {} -> {attempts}, timeout budget {} -> {} ms",
         ips.len(),
@@ -307,4 +307,137 @@ fn p1_unknown_load_freezes_baseline_and_votes() {
     }
     assert_eq!(c.status().adjustments, 0);
     println!("B frozen load suppresses 60/60 latency rounds and holds 20 ms idle baseline");
+}
+
+#[test]
+fn blackout_recovery_replay() {
+    let mut ctrl = AutoRateController::new(AutoRateConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    let mut state = ProbeState::default();
+    let mut cuts = 0;
+    for i in 0..40 {
+        state.record_sample((!(20..24).contains(&i)).then_some(5.), Ipv4Addr::LOCALHOST);
+        if i % 2 == 1 {
+            let snap = state.snapshot();
+            let before = ctrl.status().cur_dl_bps;
+            ctrl.step(before * 2 / 5, 0, &snap);
+            if i >= 24 && before > ctrl.status().cur_dl_bps {
+                cuts += 1;
+            }
+        }
+    }
+    println!(
+        "20 good, 4 misses, 16 good: {cuts} recovery cuts, final {} B/s",
+        ctrl.status().cur_dl_bps
+    );
+    assert_eq!(cuts, 0);
+}
+
+#[test]
+fn selected_path_and_late_reply_fence() {
+    let mut s = ProbeSession::new(&AutoRateConfig::default());
+    let ip = Ipv4Addr::LOCALHOST;
+    let mut c = AutoRateController::new(AutoRateConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    for (path, rtt) in [
+        ("instance/0/7/wan/1", 5.),
+        ("instance/1/8/wan2/1", 45.),
+        ("instance/0/9/wan/1", 5.),
+    ] {
+        let old = s.fence;
+        assert!(s.bind(path.into()));
+        c.missing_load(0);
+        s.set_load(Load::Busy);
+        s.finish(old, ip, Round::Reply(99.), None);
+        assert_eq!(s.snapshot().sequence, 0);
+        assert_eq!(s.snapshot().tail.count, 0);
+        for i in 0..6 {
+            s.finish(s.fence, ip, Round::Reply(rtt), None);
+            if i % 2 == 1 {
+                assert!(c.step(13_000_000, 0, &s.snapshot()).is_none());
+            }
+        }
+        let lat = s.snapshot();
+        assert_eq!((lat.base_ms, lat.jitter_ms, lat.delta_ms), (rtt, 0., 0.));
+        assert!(!s.bind(path.into()));
+    }
+    s.set_load(Load::Unknown);
+    for _ in 0..4 {
+        s.finish(s.fence, ip, Round::Reply(1.), None);
+    }
+    assert_eq!(s.snapshot().samples, 0);
+    c.missing_load(s.snapshot().sequence);
+    s.set_load(Load::Busy);
+    for _ in 0..3 {
+        for _ in 0..2 {
+            s.finish(s.fence, ip, Round::Reply(45.), None);
+        }
+        c.step(13_000_000, 0, &s.snapshot());
+    }
+    assert_eq!(s.snapshot().delta_ms, 40.);
+    assert_eq!(c.status().adjustments, 1);
+    println!("5→45→5 ms, late replies discarded, two unknown ticks preserved base, true +40 ms caused one cut");
+}
+
+#[test]
+fn local_uncertainty_and_fallback_are_not_remote_loss() {
+    let cfg = AutoRateConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let mut ctrl = AutoRateController::new(cfg.clone());
+    let mut s = ProbeSession::new(&cfg);
+    let ips = &cfg.reflectors;
+    for _ in 0..10 {
+        let (ip, r, miss) = probe_round(ips, 0, |ip| {
+            if ip == ips[0] {
+                Round::Timeout
+            } else {
+                Round::Reply(5.)
+            }
+        });
+        s.finish(s.fence, ip, r, miss);
+    }
+    assert_eq!(s.snapshot().tail.count, 10);
+    assert_eq!(s.snapshot().sequence, 10);
+    assert_eq!(s.snapshot().loss_pct, 0.);
+    ctrl.missing_load(10);
+    for _ in 0..10 {
+        s.finish(s.fence, ips[0], Round::Local, None);
+        s.finish(s.fence, ips[0], Round::Reply(4.), None);
+        assert!(ctrl.step(32_500_000, 0, &s.snapshot()).is_none());
+    }
+    assert_eq!(s.snapshot().loss_pct, 0.);
+    assert_eq!(s.snapshot().tail.excluded[1], 10);
+    assert_eq!(probe_round(ips, 0, |_| Round::Local).1, Round::Local);
+    for cap in 1..=3 {
+        let small = AutoRateConfig {
+            dl_min_bps: 1,
+            dl_max_bps: cap,
+            ul_min_bps: 1,
+            ul_max_bps: cap,
+            ..cfg.clone()
+        };
+        let mut c = AutoRateController::new(small);
+        assert!(c.load(0, 0) == Load::Idle);
+        for sequence in 1..=8 {
+            assert!(c
+                .step(
+                    0,
+                    0,
+                    &LatencySnapshot {
+                        samples: 5,
+                        sequence,
+                        success_mask: 1,
+                        delta_ms: 40.,
+                        ..Default::default()
+                    }
+                )
+                .is_none());
+        }
+    }
 }

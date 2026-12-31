@@ -2,19 +2,18 @@
 Arguments are the new daemon, v2 daemon and v2 object. No named namespace or
 pinned BPF object is created. The test needs iperf3, iproute2 and bpftool.
 """
-from contextlib import contextmanager
 import ipaddress
 import json
 import os
-from pathlib import Path
 import signal
 import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 from netns import bpf, owned, run, wait_for
-
 
 ROOT = Path("/tmp/campus-qos")
 POLICY = ROOT / "policy.conf"
@@ -85,7 +84,7 @@ def iperf(peer, expected, seconds):
     out = subprocess.run([*peer, "iperf3", "-c", DEST, "-B", CLIENT, "-p", "42555",
                                    "--cport", "44000", "-u", "-b", "12M", "-l", "900",
                                    "-t", str(seconds), "-J", "--tos", "2"],
-                                  timeout=seconds + 15, text=True, stdout=subprocess.PIPE).stdout
+                                  check=True, timeout=seconds + 15, text=True, stdout=subprocess.PIPE).stdout
     result = json.loads(out)
     assert "error" not in result, result.get("error")
     received = result["end"]["sum_received"]
@@ -103,12 +102,12 @@ def media(daemon, peer):
     def publish(seq, entries, lifetime=5000):
         now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
         s = stats()
-        rows = [dict(family=4, address=ip, expires_ms=now+lifetime) for ip in entries]
-        data = dict(schema_version=1, boot_id=s["boot_id"], instance_id="a"*32,
-                    seq=seq, owner_generation=s["owner_generation"],
-                    applied_generation=s["applied_generation"], media_generation=seq,
-                    lan_ifindex=s["ifindex"], monotonic_ms=now, expires_ms=now+6000,
-                    complete=True, entries=rows)
+        rows = [{"family": 4, "address": ip, "expires_ms": now+lifetime} for ip in entries]
+        data = {"schema_version": 1, "boot_id": s["boot_id"], "instance_id": "a"*32,
+                "seq": seq, "owner_generation": s["owner_generation"],
+                "applied_generation": s["applied_generation"], "media_generation": seq,
+                "lan_ifindex": s["ifindex"], "monotonic_ms": now, "expires_ms": now+6000,
+                "complete": True, "entries": rows}
         tmp = MEDIA.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         tmp.replace(MEDIA)
@@ -141,7 +140,7 @@ def media(daemon, peer):
 def exercise(peer, senders):
     new, old, v2 = sys.argv[1:]
     policy(CAP)
-    bad = subprocess.run(args(new, v2), capture_output=True, text=True, timeout=10)
+    bad = subprocess.run(args(new, v2), capture_output=True, text=True, timeout=10, check=False)
     assert bad.returncode != 0 and "ABI v3 SHA-256 mismatch" in bad.stderr, bad.stderr
     print("v2 rejected by v3 loader")
     for binary, obj, expected in [(old, v2, 125000), (new, ELF, 53125)]:
@@ -204,7 +203,7 @@ def exercise(peer, senders):
             media(daemon, peer)
 
 
-def main():
+def main(runner=exercise, lifetime=240):
     for ns in ("net", "mnt"):
         assert os.readlink("/proc/self/ns/" + ns) != os.readlink("/proc/1/ns/" + ns)
     os.umask(0o077)
@@ -217,7 +216,7 @@ def main():
     run("ip", "link", "add", "brtest", "type", "veth", "peer", "name", "client")
     run("ip", "addr", "add", "10.0.0.1/22", "dev", "brtest")
     run("ip", "link", "set", "brtest", "up")
-    with process("unshare", "-n", "sleep", "240") as child:
+    with process("unshare", "-n", "sleep", str(lifetime)) as child:
         wait_for(lambda: os.readlink(f"/proc/{child.pid}/ns/net") != os.readlink("/proc/self/ns/net"))
         peer = ["nsenter", "-t", str(child.pid), "-n"]
         run("ip", "link", "set", "client", "netns", str(child.pid))
@@ -228,7 +227,7 @@ def main():
         subprocess.run([*peer, "ip", "-batch", "-"], check=True, text=True,
                        input="".join(f"addr add {ip}/32 dev client\n" for ip in senders))
         with process("iperf3", "-s", "-B", DEST, "-p", "42555"):
-            exercise(peer, senders)
+            runner(peer, senders)
 
 
 if __name__ == "__main__":

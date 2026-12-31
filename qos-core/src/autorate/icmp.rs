@@ -1,4 +1,4 @@
-use super::ATTEMPT_TIMEOUT;
+use super::{Round, ATTEMPT_TIMEOUT};
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
@@ -25,7 +25,7 @@ pub(super) fn probe_icmp_once(
     ident: u16,
     seq: u16,
     round_end: Instant,
-) -> Option<f64> {
+) -> Round {
     let mut pkt = [0u8; 16];
     pkt[0] = 8; // ICMP_ECHO
     pkt[1] = 0;
@@ -72,8 +72,8 @@ pub(super) fn probe_icmp_once(
             std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
         )
     };
-    if sent < 0 {
-        return None;
+    if sent != pkt.len() as isize || t0 >= round_end {
+        return Round::Local;
     }
 
     let deadline = (t0 + ATTEMPT_TIMEOUT).min(round_end);
@@ -91,8 +91,11 @@ pub(super) fn probe_icmp_once(
             .min(250) as libc::c_int;
         // SAFETY: poll receives exactly one writable pollfd and retains no pointer.
         let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
-        if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
-            break;
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 || pfd.revents != libc::POLLIN {
+            return Round::Local;
         }
         let mut from = addr;
         let mut from_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
@@ -109,7 +112,7 @@ pub(super) fn probe_icmp_once(
             )
         };
         if n <= 0 {
-            break;
+            return Round::Local;
         }
         if n < 28 {
             continue;
@@ -128,9 +131,18 @@ pub(super) fn probe_icmp_once(
             let rid = u16::from_be_bytes([rbuf[ihl + 4], rbuf[ihl + 5]]);
             let rseq = u16::from_be_bytes([rbuf[ihl + 6], rbuf[ihl + 7]]);
             if rid == ident && rseq == seq {
-                return Some(t0.elapsed().as_secs_f64() * 1000.0);
+                let now = Instant::now();
+                return if now <= deadline {
+                    Round::Reply(now.duration_since(t0).as_secs_f64() * 1000.)
+                } else {
+                    Round::Local
+                };
             }
         }
     }
-    None
+    if recv_iters >= 64 {
+        Round::Local
+    } else {
+        Round::Timeout
+    }
 }

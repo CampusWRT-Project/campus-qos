@@ -50,6 +50,37 @@ fn due(now: Duration, next: &mut Duration, period: Duration) -> bool {
     true
 }
 
+// A runtime change is a new actuator revision of the current operation.
+// A failed proof publication is retried without advancing the generation.
+fn renew(
+    operation: &mut Operation,
+    engine: &mut QosEbpfEngine,
+    policy: &policy::LoadedPolicy,
+    flow: (u64, u64),
+    shaper: &nss_qdisc::NssQdiscSnapshot,
+    linked: Option<u32>,
+) -> bool {
+    let ready = operation.confirm(shaper.shaper(policy));
+    let revision = operation.revisions();
+    let outcome = if linked != Some(engine.ifindex()) {
+        Outcome::Failed("links")
+    } else if !engine.verify_revision(revision.committed, revision.desired) {
+        Outcome::Failed("maps")
+    } else if !ready {
+        Outcome::Failed("qdisc")
+    } else if let Err(err) = operation.obligations(policy, flow, engine.ifindex()) {
+        eprintln!("[qos-core] obligations: {err}");
+        Outcome::Failed("obligations")
+    } else {
+        Outcome::Applied
+    };
+    if let Err(e) = operation.receipt(outcome, policy, flow) {
+        eprintln!("[qos-core] receipt: {e}");
+        return false;
+    }
+    matches!(outcome, Outcome::Applied)
+}
+
 fn main() {
     let action = env::args().nth(1);
     if action.as_deref() == Some("--policy-identity") {
@@ -181,26 +212,25 @@ fn main() {
 
     let prober = LatencyProber::start(&cur_policy.autorate);
     prober.set_load(autorate::Load::Unknown);
-    let mut control = RateTracker::default();
+    let mut tracker = RateTracker::default();
     let mut meter = Meter::default();
     let mut sample = Sample::default();
     let mut seq = 0u32;
     let mut errors = 0u64;
-    let mut revision = 0u64;
+    operation.commit_revision();
+    let mut observation_id = 0u64;
+    let mut reasons = None;
+    let mut lane_key = None;
+    let mut lane_until = 0;
     let mut pending = false;
     let mut latest = operation.desired;
     let mut marker = 0;
     let mut receipt_due = true;
-    let mut last_obligations = Duration::ZERO;
-    let mut obligations_valid = true;
     let mut last_verify = Duration::ZERO;
-    let mut exporter = cli.stats_file.as_ref().map(|path| {
-        (
-            path,
-            RateTracker::default(),
-            std::collections::HashMap::new(),
-        )
-    });
+    let mut exporter = cli
+        .stats_file
+        .as_ref()
+        .map(|path| (path, std::collections::HashMap::new()));
 
     let mut tuner = if cli.enable_tuner {
         Some(AdaptiveTuner::init())
@@ -213,6 +243,7 @@ fn main() {
     let mut next_control = Duration::ZERO;
     let mut initial = true;
     let mut policy_generation = 1_u64;
+    let mut lan_generation = 1u64;
     let mut link_error = None;
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
@@ -223,17 +254,13 @@ fn main() {
             pressure.sample(&operation.boot);
         }
         let requested = pending && control_due;
-        let old_rates = (
-            cur_policy.global.dl_rate_bps,
-            cur_policy.global.ul_rate_bps,
-            active_flow_cap,
-        );
         let old_index = engine.ifindex();
         let export_due = exporter.is_some() && (due(now, &mut next_export, interval) || requested);
         if control_due || requested {
             link_error = match engine.reconcile_links() {
                 Ok(repaired) => {
                     if repaired {
+                        lan_generation = lan_generation.saturating_add(1);
                         meter = Meter::default();
                         receipt_due = true;
                         prober.set_load(autorate::Load::Unknown);
@@ -248,6 +275,10 @@ fn main() {
             if engine.needs_full_resync {
                 if let Err(e) = engine.apply_policy(&cur_policy, active_flow_cap) {
                     eprintln!("[qos-core] policy map recovery failed: {e}");
+                } else {
+                    operation.request_revision();
+                    operation.commit_revision();
+                    receipt_due = true;
                 }
             }
         }
@@ -326,9 +357,13 @@ fn main() {
                         publication.as_ref(),
                     );
                     let ns = nss_qdisc.snapshot();
-                    if ns.reason != "ok" {
+                    candidate.commit_revision();
+                    if !candidate.confirm(ns.shaper(&new_pol)) {
                         return Err("qdisc".into());
                     }
+                    candidate
+                        .obligations(&new_pol, new_flow_cap, engine.ifindex())
+                        .map_err(|e| e.to_string())?;
                     candidate
                         .receipt(Outcome::Applied, &new_pol, new_flow_cap)
                         .map_err(|e| e.to_string())
@@ -339,6 +374,7 @@ fn main() {
                     receipt_due = false;
                     last_verify = now;
                     policy_generation = policy_generation.saturating_add(1);
+                    lan_generation = lan_generation.saturating_add(1);
                     autorate = next_controller;
                     if cur_policy.autorate != new_pol.autorate {
                         prober.reconfigure(&new_pol.autorate);
@@ -400,6 +436,24 @@ fn main() {
                     RateSource::Policy
                 },
             );
+            let mut changed = false;
+            if control_due {
+                let at = records::now_ms();
+                mirror = if pressure.optional()
+                    && link_error.is_none()
+                    && !engine.needs_full_resync
+                    && operation.applied == Some(operation.desired)
+                {
+                    guard.read(&operation, engine.ifindex(), at)
+                } else {
+                    media::Mirror::default()
+                };
+                let (key, until) = mirror.lane(at);
+                changed = key != lane_key || (lane_key.is_some() && at >= lane_until);
+                nss_qdisc.bind_media(key.clone(), until, at);
+                lane_key = key;
+                lane_until = until;
+            }
             if control_due
                 && pressure.optional()
                 && link_error.is_none()
@@ -411,38 +465,36 @@ fn main() {
                 next.ul_rate_bps = mwan_snap.scaled_ul_bps;
                 let want_flow = (mwan_snap.flow_dl_bps, mwan_snap.flow_ul_bps);
                 if next != cur_policy.global || want_flow != active_flow_cap {
-                    if let Err(e) = engine.update_rates(next, want_flow) {
+                    changed = true;
+                    if next.ul_rate_bps != cur_policy.global.ul_rate_bps
+                        && reason == SyncReason::Periodic
+                    {
+                        reason = SyncReason::UploadChanged;
+                    }
+                    if let Err(e) = engine.update_runtime(next, want_flow, &mirror) {
                         eprintln!("[qos-core] MWAN bank update failed: {e}");
                     } else {
-                        if next.ul_rate_bps != cur_policy.global.ul_rate_bps
-                            && reason == SyncReason::Periodic
-                        {
-                            reason = SyncReason::UploadChanged;
-                        }
                         cur_policy.global = next;
                         active_flow_cap = want_flow;
                     }
                 }
             }
-
+            if changed {
+                operation.request_revision();
+                receipt_due = true;
+                if !engine.needs_full_resync {
+                    match engine.update_runtime(cur_policy.global, active_flow_cap, &mirror) {
+                        Ok(()) => operation.commit_revision(),
+                        Err(e) => eprintln!("[qos-core] runtime bank update failed: {e}"),
+                    }
+                }
+            }
             if (control_due || reason != SyncReason::Periodic) && pressure.optional() {
                 nss_qdisc.sync(&cur_policy, reason, now, publication.as_ref());
             }
             let ns = nss_qdisc.snapshot();
-            if (now.saturating_sub(last_obligations) >= Duration::from_secs(5)
-                || marker != engine.ifindex())
-                && !engine.needs_full_resync
-            {
-                if let Err(err) =
-                    operation.obligations(&cur_policy, active_flow_cap, engine.ifindex())
-                {
-                    obligations_valid = false;
-                    eprintln!("[qos-core] obligations: {err}");
-                    receipt_due = true;
-                } else {
-                    obligations_valid = true;
-                    last_obligations = now;
-                }
+            if control_due {
+                receipt_due |= !operation.confirm(ns.shaper(&cur_policy));
             }
             if marker != engine.ifindex() && link_error.is_none() {
                 match operation.publish_marker(engine.iface(), engine.ifindex()) {
@@ -457,49 +509,39 @@ fn main() {
                     || link_error.is_some()
                     || engine.needs_full_resync)
             {
-                let outcome = if link_error.is_some() || marker != engine.ifindex() {
-                    Outcome::Failed("links")
-                } else if engine.needs_full_resync || engine.verify_policy().is_err() {
-                    engine.needs_full_resync = true;
-                    Outcome::Failed("maps")
-                } else if !obligations_valid {
-                    Outcome::Failed("obligations")
-                } else if ns.reason != "ok" {
-                    Outcome::Failed("qdisc")
-                } else {
-                    Outcome::Applied
-                };
-                receipt_due = !matches!(outcome, Outcome::Applied);
-                if let Err(e) = operation.receipt(outcome, &cur_policy, active_flow_cap) {
-                    eprintln!("[qos-core] receipt: {e}");
-                    receipt_due = true;
-                }
+                receipt_due = !renew(
+                    &mut operation,
+                    &mut engine,
+                    &cur_policy,
+                    active_flow_cap,
+                    &ns,
+                    link_error.is_none().then_some(marker),
+                );
                 last_verify = now;
             }
             let at = records::now_ms();
+            let proof = measurement::proof(&operation, engine.ifindex(), &ns, at);
             if control_due {
-                mirror = media::Mirror::default();
-                if !engine.needs_full_resync {
-                    let desired = if pressure.optional() && link_error.is_none() && !receipt_due {
-                        guard.read(&operation, engine.ifindex(), at)
-                    } else {
-                        media::Mirror::default()
-                    };
-                    match engine.update_media(&desired) {
-                        Ok(()) => mirror = desired,
-                        Err(e) => eprintln!("[qos-core] media bank update failed: {e}"),
+                let gs = engine.read_global_state();
+                let mut runtime_write = false;
+                if let Some(path) = measurement::probe_path(
+                    engine.ifindex(),
+                    lan_generation,
+                    &cur_policy.mwan_sync,
+                    publication.as_ref(),
+                ) {
+                    if prober.bind(path) {
+                        autorate.missing_load(0);
                     }
                 }
-            }
-            let proof = measurement::proof(&operation, engine.ifindex(), &ns, at);
-            let gs = engine.read_global_state();
-            let lat = prober.snapshot();
-            if control_due {
+                let lat = prober.snapshot();
+                observation_id = observation_id.saturating_add(1);
                 sample = meter.sample(Input {
                     op: &operation,
                     at,
                     index: engine.ifindex(),
-                    active: !receipt_due
+                    active: latest == operation.desired
+                        && !receipt_due
                         && !engine.needs_full_resync
                         && link_error.is_none()
                         && pressure.optional(),
@@ -509,19 +551,20 @@ fn main() {
                     proof,
                     leaves: nss_qdisc.leaves(),
                 });
-            }
-            let elapsed = started.elapsed();
-            if let Ok(gs) = &gs {
-                if control_due {
-                    let rates =
-                        control.sample(&cur_policy.global, gs, elapsed.as_secs_f64(), sample);
+                sample.id = observation_id;
+                let elapsed = started.elapsed();
+                if let Ok(gs) = &gs {
+                    let rates = tracker.collect(&cur_policy.global, gs, sample, &lat);
                     if rates.valid && !engine.needs_full_resync && link_error.is_none() {
                         prober.set_load(autorate.load(rates.dl_bps, rates.ul_bps));
                         if let Some((dl, ul)) = autorate.step(rates.dl_bps, rates.ul_bps, &lat) {
                             let mut next = cur_policy.global;
                             next.dl_rate_bps = dl;
                             next.ul_rate_bps = ul;
-                            match engine.update_rates(next, active_flow_cap) {
+                            runtime_write = true;
+                            operation.request_revision();
+                            receipt_due = true;
+                            match engine.update_runtime(next, active_flow_cap, &mirror) {
                                 Ok(()) => {
                                     if ul != cur_policy.global.ul_rate_bps
                                         && reason == SyncReason::Periodic
@@ -529,6 +572,15 @@ fn main() {
                                         reason = SyncReason::UploadChanged;
                                     }
                                     cur_policy.global = next;
+                                    operation.commit_revision();
+                                    if reason == SyncReason::UploadChanged {
+                                        nss_qdisc.sync(
+                                            &cur_policy,
+                                            reason,
+                                            now,
+                                            publication.as_ref(),
+                                        );
+                                    }
                                 }
                                 Err(e) => {
                                     autorate.restore_rates(
@@ -543,36 +595,68 @@ fn main() {
                         prober.set_load(autorate::Load::Unknown);
                         autorate.missing_load(lat.sequence);
                     }
-                    if let Some(t) = tuner.as_mut().filter(|_| pressure.optional()) {
-                        t.tick(rates.pps(), rates.activity);
+                    if let Some(t) = tuner.as_mut() {
+                        if pressure.optional() {
+                            let coverage = if rates.valid {
+                                sys_tuner::Coverage::Complete
+                            } else {
+                                sys_tuner::Coverage::Partial
+                            };
+                            t.tick(at, gs, coverage, rates.activity);
+                        } else {
+                            t.pause();
+                        }
+                    }
+                } else if let Err(e) = &gs {
+                    eprintln!("[qos-core] GLOBAL_STATS unavailable: {e}");
+                    tracker.collect(&cur_policy.global, &Default::default(), sample, &lat);
+                    prober.set_load(autorate::Load::Unknown);
+                    autorate.missing_load(lat.sequence);
+                    if let Some(t) = tuner.as_mut() {
+                        t.pause();
                     }
                 }
-            } else if let Err(e) = &gs {
-                eprintln!("[qos-core] GLOBAL_STATS unavailable: {e}");
-                if control_due {
+
+                if !changed && !runtime_write && !engine.needs_full_resync {
+                    // An unchanged mirror's lease can be refreshed in the same bank
+                    // transaction as an AutoRate update, with no extra selector flip.
+                    if let Err(e) =
+                        engine.update_runtime(cur_policy.global, active_flow_cap, &mirror)
+                    {
+                        eprintln!("[qos-core] media lease refresh: {e}");
+                        runtime_write = true;
+                        operation.request_revision();
+                        receipt_due = true;
+                    }
+                }
+                if engine.needs_full_resync {
+                    mirror = media::Mirror::default();
+                    if let Err(e) = engine.apply_policy(&cur_policy, active_flow_cap) {
+                        eprintln!("[qos-core] runtime withdrawal: {e}");
+                    }
+                    // The failed target cannot be credited to this rollback.
+                    engine.needs_full_resync = true;
+                    receipt_due = true;
+                }
+                if runtime_write && latest == operation.desired {
+                    receipt_due = !renew(
+                        &mut operation,
+                        &mut engine,
+                        &cur_policy,
+                        active_flow_cap,
+                        &nss_qdisc.snapshot(),
+                        link_error.is_none().then_some(marker),
+                    );
+                    last_verify = now;
                     prober.set_load(autorate::Load::Unknown);
                     autorate.missing_load(lat.sequence);
                 }
-            }
 
-            if old_rates
-                != (
-                    cur_policy.global.dl_rate_bps,
-                    cur_policy.global.ul_rate_bps,
-                    active_flow_cap,
-                )
-            {
-                revision = revision.saturating_add(1);
-                if reason == SyncReason::UploadChanged && pressure.optional() {
-                    nss_qdisc.sync(&cur_policy, reason, now, publication.as_ref());
-                }
-            }
-
-            if export_due {
-                if let Some((path, tracker, clients)) = &mut exporter {
+                if let Some((path, clients)) = &mut exporter {
+                    reasons = engine.read_reasons().ok();
                     let empty = qos_common::GlobalState::default();
                     let gs = gs.as_ref().unwrap_or(&empty);
-                    let states = if !pressure.optional() {
+                    let states = if !pressure.detail(path) {
                         clients.clear();
                         None
                     } else {
@@ -584,7 +668,7 @@ fn main() {
                             }
                         }
                     };
-                    let json = tracker.render_json(Telemetry {
+                    tracker.render_json(Telemetry {
                         iface: engine.iface(),
                         ifindex: engine.ifindex(),
                         policy_generation,
@@ -610,6 +694,10 @@ fn main() {
                         nss_qdisc: Some(&nss_qdisc.snapshot()),
                         sample,
                     });
+                }
+            }
+            if export_due {
+                if let Some((path, _)) = &exporter {
                     let Some(next_seq) = seq.checked_add(1) else {
                         eprintln!("sequence exhausted");
                         break;
@@ -621,11 +709,12 @@ fn main() {
                     };
                     let report = Publication {
                         media: mirror.status(at),
-                        reasons: engine.read_reasons().ok(),
+                        reasons,
                         op: &operation,
                         seq: next_seq,
                         errors,
-                        revision,
+                        revision: operation.revisions().desired,
+                        pending: receipt_due || latest != operation.desired,
                         pressure: pressure.name(),
                         ecn: proof.ecn,
                         at,
@@ -633,7 +722,7 @@ fn main() {
                         snapshot: publication.as_ref(),
                         sync,
                     };
-                    if let Err(e) = report.write(path, json) {
+                    if let Err(e) = report.write(path, tracker.rendered()) {
                         errors = errors.saturating_add(1);
                         eprintln!("[qos-core] write {}: {e}", path.display());
                     } else {
@@ -684,46 +773,5 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_control_vote_needs_its_own_round_regardless_of_export_rate() {
-        for ms in [250, 1000, 10000] {
-            let mut control = Duration::ZERO;
-            let mut export = Duration::ZERO;
-            let mut ctrl = AutoRateController::new(autorate::AutoRateConfig {
-                enabled: true,
-                ..Default::default()
-            });
-            let mut lat = autorate::LatencySnapshot {
-                success_mask: 1,
-                sequence: 1,
-                delta_ms: 40.0,
-                samples: 5,
-                ..Default::default()
-            };
-            let mut ticks = 0;
-            let mut renders = 0;
-            let mut first = None;
-            for i in 0..40 {
-                let now = Duration::from_millis(i * 250);
-                if due(now, &mut control, Duration::from_secs(1)) {
-                    ticks += 1;
-                    if i >= 8 {
-                        lat.sequence = i / 2;
-                    }
-                    if ctrl.step(32_500_000, 0, &lat).is_some() {
-                        first.get_or_insert(now);
-                    }
-                }
-                if due(now, &mut export, Duration::from_millis(ms)) {
-                    renders += 1;
-                }
-            }
-            assert_eq!(ticks, 10);
-            assert_eq!(first, Some(Duration::from_secs(2)));
-            println!("B09 export {ms}ms: {renders} renders, {ticks} control ticks, frozen round held, first cut {first:?}");
-        }
-    }
-}
+#[path = "runtime/control_tests.rs"]
+mod control_tests;

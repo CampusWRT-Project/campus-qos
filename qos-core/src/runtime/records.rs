@@ -75,6 +75,29 @@ pub fn json_file(path: &str, limit: usize) -> Option<Value> {
     let (data, _) = read(Path::new(path), limit).ok()?;
     serde_json::from_str(&data).ok()
 }
+// Allow simultaneous replacement of receipts, obligations, admission,
+// lease, mirror and minimum snapshots. Also leave space for metadata,
+// independent writers and the optional file currently being composed.
+pub fn detail_space(dir: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: dir is NUL terminated and the output is a writable statvfs.
+    if unsafe { libc::statvfs(dir.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: a successful statvfs initializes the output.
+    let s = unsafe { stats.assume_init() };
+    let block = s.f_frsize.max(1);
+    let needed = [4, 4, 4, 4, 4, 4, 32, 32, 32, 16, 64, 64, 64, 64, 64, 64]
+        .into_iter()
+        .map(|kib| (kib as libc::c_ulong * 1024).div_ceil(block))
+        .sum::<libc::c_ulong>();
+    s.f_favail >= 20 && s.f_bavail >= needed as _ && s.f_bavail.saturating_sub(needed as _) >= 16
+}
+
 pub fn publish(name: &str, value: &Value, limit: usize) -> io::Result<()> {
     write_atomic(&Path::new(DIR).join(name), &value.to_string(), limit)
 }
