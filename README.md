@@ -56,6 +56,13 @@ The v1 receipt identifies the verified operation independently of v2
 Guard. A null rate indicates a gap. A verified idle sample reports zero.
 `summary_v2` exposes anonymous counts and state for read-only accounts.
 
+## OpenWrt packaging
+
+`campus-qos` declares `+tc-full` to match `campus-mwan`. Keep all
+`CampusWRT-CI` profiles on `tc-full` as well. The full and tiny variants
+both declare `PROVIDES:=tc`, so OpenWrt's APK solver rejects images that
+select both.
+
 ## Build on Linux
 
 Use stable Rust for the workspace.

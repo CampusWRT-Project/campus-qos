@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=campus-qos
 PKG_VERSION:=0.2.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_MAINTAINER:=NeolnaX
 PKG_LICENSE:=MIT
@@ -43,7 +43,7 @@ define Package/campus-qos
   SUBMENU:=Routing and Redirection
   TITLE:=Rust + Aya eBPF QoS and gaming traffic prioritization
   URL:=https://github.com/CampusWRT-Project/campus-qos
-  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf +tc-tiny +nftables-json +jsonfilter
+  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf +tc-full +nftables-json +jsonfilter
 endef
 
 define Package/campus-qos/description
